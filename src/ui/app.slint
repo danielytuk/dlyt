@@ -1,0 +1,151 @@
+import { Button, CheckBox, ComboBox, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    title: "DLYT — YouTube / Music";
+    width: 620px;
+    height: 430px;
+    background: #121623;
+
+    in-out property <string> url: "";
+    in-out property <string> output-dir: "";
+    in-out property <bool> playlist: false;
+    in-out property <bool> review: false;
+    in-out property <bool> no-metadata: false;
+    in-out property <bool> skip-existing: false;
+    in-out property <bool> resume: false;
+    in-out property <int> jobs-index: 0;
+    in-out property <string> status: "Paste a YouTube link. Publicly accessible or explicitly authorized content only.";
+    in-out property <int> progress: 0;
+    in-out property <int> format-index: 0;
+    in-out property <int> id3-index: 0;
+    in-out property <bool> running: false;
+
+    callback start-download();
+    callback cancel();
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        Text { text: "DLYT"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
+        Text { text: "Lightweight native-Rust music downloader + tagger"; color: #AAB1C3; }
+
+        LineEdit { text <=> url; placeholder-text: "https://www.youtube.com/watch?v=…"; enabled: !root.running; }
+        LineEdit { text <=> output-dir; placeholder-text: "Downloads folder (optional)"; enabled: !root.running; }
+
+        HorizontalLayout { spacing: 10px;
+            ComboBox { model: ["MP3", "FLAC"]; current-index <=> root.format-index; enabled: !root.running; }
+            ComboBox { model: ["ID3v2.3", "ID3v2.4"]; current-index <=> root.id3-index; enabled: !root.running; }
+            CheckBox { text: "Playlist"; checked <=> root.playlist; enabled: !root.running; }
+        }
+
+        HorizontalLayout { spacing: 10px;
+            CheckBox { text: "Review metadata"; checked <=> root.review; enabled: !root.running; }
+            CheckBox { text: "No metadata"; checked <=> root.no-metadata; enabled: !root.running; }
+            CheckBox { text: "Skip existing"; checked <=> root.skip-existing; enabled: !root.running; }
+            CheckBox { text: "Resume"; checked <=> root.resume; enabled: !root.running; }
+        }
+
+        HorizontalLayout { spacing: 10px;
+            Text { text: "Parallel jobs:"; color: #E7EAF0; vertical-alignment: center; }
+            ComboBox { model: ["1", "2", "3", "4"]; current-index <=> root.jobs-index; enabled: !root.running; }
+        }
+
+        HorizontalLayout { spacing: 10px;
+            Button { text: "Download"; enabled: !root.running; clicked => { root.start-download(); } }
+            Button { text: "Cancel"; enabled: root.running; clicked => { root.cancel(); } }
+        }
+
+        ProgressIndicator { progress: root.progress / 100; }
+
+        ScrollView { vertical-stretch: 1;
+            Text { text: root.status; color: #AAB1C3; wrap: word-wrap; }
+        }
+    }
+}
+
+export component ReviewWindow inherits Window {
+    title: "DLYT — Review Metadata";
+    width: 720px;
+    height: 560px;
+    background: #121623;
+
+    in property <[string]> candidates;
+    in property <string> original-title;
+    in property <string> original-parsed;
+    in property <string> conflicts;
+    in property <string> provenance;
+    in property <bool> artwork-available;
+    in-out property <string> artwork-path: "";
+    in-out property <int> selected: 0;
+
+    in-out property <string> title-field: "";
+    in-out property <string> artist-field: "";
+    in-out property <string> album-artist-field: "";
+    in-out property <string> album-field: "";
+    in-out property <string> release-date-field: "";
+    in-out property <string> year-field: "";
+    in-out property <string> genre-field: "";
+    in-out property <string> track-number-field: "";
+    in-out property <string> track-total-field: "";
+    in-out property <string> disc-number-field: "";
+    in-out property <string> disc-total-field: "";
+    in-out property <string> composer-field: "";
+    in-out property <string> label-field: "";
+    in-out property <string> copyright-field: "";
+    in-out property <string> bpm-field: "";
+    in-out property <string> key-field: "";
+    in-out property <string> remixer-field: "";
+    in-out property <string> isrc-field: "";
+    in-out property <string> lyrics-field: "";
+    in-out property <string> source-field: "";
+    in-out property <string> comment-field: "";
+
+    callback select(int);
+    callback accept();
+    callback cancel();
+    callback source-hint();
+
+    VerticalLayout { padding: 14px; spacing: 8px;
+        Text { text: "Review Metadata"; font-size: 20px; font-weight: 700; color: #E7EAF0; }
+        Text { text: "Original: " + root.original-title; color: #AAB1C3; wrap: word-wrap; }
+        Text { text: "Parsed: " + root.original-parsed; color: #AAB1C3; wrap: word-wrap; }
+
+        HorizontalLayout { spacing: 12px;
+            ScrollView { width: 280px;
+                VerticalLayout { spacing: 4px;
+                    for candidate[index] in root.candidates : Button { text: candidate; clicked => { root.select(index); } }
+                    Button { text: "Use source hints"; clicked => { root.source-hint(); } }
+                }
+            }
+            ScrollView { horizontal-stretch: 1;
+                VerticalLayout { spacing: 5px;
+                    LineEdit { text <=> root.title-field; placeholder-text: "Title"; }
+                    LineEdit { text <=> root.artist-field; placeholder-text: "Artist"; }
+                    LineEdit { text <=> root.album-artist-field; placeholder-text: "Album artist"; }
+                    LineEdit { text <=> root.album-field; placeholder-text: "Album"; }
+                    LineEdit { text <=> root.release-date-field; placeholder-text: "Release date"; }
+                    LineEdit { text <=> root.year-field; placeholder-text: "Year"; }
+                    LineEdit { text <=> root.genre-field; placeholder-text: "Genre"; }
+                    HorizontalLayout { LineEdit { text <=> root.track-number-field; placeholder-text: "Track"; } LineEdit { text <=> root.track-total-field; placeholder-text: "Total"; } }
+                    HorizontalLayout { LineEdit { text <=> root.disc-number-field; placeholder-text: "Disc"; } LineEdit { text <=> root.disc-total-field; placeholder-text: "Disc total"; } }
+                    LineEdit { text <=> root.composer-field; placeholder-text: "Composer"; }
+                    LineEdit { text <=> root.label-field; placeholder-text: "Label"; }
+                    LineEdit { text <=> root.copyright-field; placeholder-text: "Copyright"; }
+                    HorizontalLayout { LineEdit { text <=> root.bpm-field; placeholder-text: "BPM"; } LineEdit { text <=> root.key-field; placeholder-text: "Key"; } }
+                    LineEdit { text <=> root.remixer-field; placeholder-text: "Remixer"; }
+                    LineEdit { text <=> root.isrc-field; placeholder-text: "ISRC"; }
+                    LineEdit { text <=> root.lyrics-field; placeholder-text: "Lyrics"; }
+                    LineEdit { text <=> root.source-field; placeholder-text: "Source"; }
+                    LineEdit { text <=> root.comment-field; placeholder-text: "Extra comment"; }
+                }
+            }
+        }
+
+        LineEdit { text <=> root.artwork-path; placeholder-text: "Optional artwork image path; '-' clears"; }
+        Text { text: root.artwork-available ? "Artwork available" : "No artwork"; color: #AAB1C3; }
+        Text { text: root.conflicts; color: #AAB1C3; wrap: word-wrap; }
+        Text { text: root.provenance; color: #AAB1C3; wrap: word-wrap; }
+        HorizontalLayout { Button { text: "Cancel (keep first)"; clicked => { root.cancel(); } } Button { text: "Use Selection"; clicked => { root.accept(); } } }
+    }
+}

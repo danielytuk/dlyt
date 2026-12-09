@@ -1,0 +1,154 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Format, lint, tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --all-targets
+      - name: Test
+        run: cargo test --all-targets
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            asset: dlyt-x86_64-pc-windows-msvc.exe
+            binary: dlyt.exe
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            asset: dlyt-aarch64-pc-windows-msvc.exe
+            binary: dlyt.exe
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            asset: dlyt-x86_64-unknown-linux-gnu
+            binary: dlyt
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            asset: dlyt-aarch64-unknown-linux-gnu
+            binary: dlyt
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux Slint build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev libclang-dev
+      - name: Build release
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Package raw binary + checksum
+        shell: bash
+        run: |
+          mkdir -p dist checksums
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}" || true
+          if command -v sha256sum; then
+            (cd dist && sha256sum "${{ matrix.asset }}") > "checksums/${{ matrix.asset }}.sha256"
+          else
+            (cd dist && shasum -a 256 "${{ matrix.asset }}") > "checksums/${{ matrix.asset }}.sha256"
+          fi
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/${{ matrix.asset }}
+      - name: Upload checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksum-${{ matrix.target }}
+          path: checksums/${{ matrix.asset }}.sha256
+
+  checksums:
+    name: SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Build SHA256SUMS
+        run: |
+          find artifacts -name '*.sha256' -type f -print0 | sort -z | xargs -0 cat > SHA256SUMS
+          sort -k2 -o SHA256SUMS SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload SHA256SUMS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sha256sums
+          path: SHA256SUMS
+
+  release:
+    name: Publish GitHub Release
+    needs: [test, build, checksums]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: actions/checkout@v4
+      - name: Verify release version + artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          [[ "$tag" == v*.*.* ]]
+          [[ "$version" == "$cargo_version" ]]
+          mkdir -p release
+          find artifacts -type f -name 'dlyt-*' ! -name '*.sha256' -exec cp {} release/ \;
+          find artifacts -type f -name 'SHA256SUMS' -exec cp {} release/ \;
+          required=(
+            dlyt-x86_64-pc-windows-msvc.exe
+            dlyt-aarch64-pc-windows-msvc.exe
+            dlyt-x86_64-unknown-linux-gnu
+            dlyt-aarch64-unknown-linux-gnu
+          )
+          for asset in "${required[@]}"; do test -f "release/$asset"; done
+          test -f release/SHA256SUMS
+          (cd release && sha256sum -c SHA256SUMS)
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            release/dlyt-x86_64-pc-windows-msvc.exe \
+            release/dlyt-aarch64-pc-windows-msvc.exe \
+            release/dlyt-x86_64-unknown-linux-gnu \
+            release/dlyt-aarch64-unknown-linux-gnu \
+            release/SHA256SUMS \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "DLYT ${GITHUB_REF_NAME}. See README.md. SHA256SUMS contains SHA-256 checksums for raw per-platform binaries." \
+            --verify-tag

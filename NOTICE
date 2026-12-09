@@ -1,0 +1,38 @@
+DLYT
+Copyright 2026 danielytuk and contributors
+
+Licensed under GPL-3.0-or-later. See LICENSE.
+
+This rewrite ports concepts and matching helpers from the included original `main.py`
+(YouTube title parsing, source hints, metadata merging, review candidate behavior,
+filename sanitization/uniqueness, playlist ordering, iTunes mapping, JioSaavn field
+mapping, Shazam extraction/voting, and ID3 compatibility fields). Original project
+licensing must be preserved; this NOTICE does not grant rights to external content.
+
+Native components used by Cargo include (licenses remain with their upstream projects):
+
+- rusty_ytdl — native YouTube metadata/format retrieval (MIT OR Apache-2.0)
+- SongRec (`songrec` / Marekkon5 SongRec `master`) — Shazam signature generation,
+  recognition, signature format; SongRec is GPL-3.0-or-later
+- ytmusic-rs / ytmusicapi — YouTube Music API access; MIT-compatible upstream licenses
+- Symphonia — audio decoding; permissive upstream licenses
+- rubato — audio resampling; permissive upstream licenses
+- mp3lame-encoder / mp3lame-sys + bundled LAME where available — LAME MP3 encoding;
+  LAME is LGPL-2.0-or-later; binding/component licenses remain upstream; no FFmpeg
+- flacenc — pure-Rust FLAC encoding; Apache-2.0
+- id3 — MP3 ID3v2.3 / ID3v2.4 tags; MIT
+- metaflac — FLAC Vorbis/Picture tags; MIT
+- Slint — GUI toolkit; Slint offers GPL-3.0-only, royalty-free, or commercial terms;
+  review the selected Slint license for distribution
+- clap, reqwest, tokio, serde, scraper-style extraction components, sha2, semver,
+  self-replace, and other Cargo dependencies retain their upstream licenses
+- GPL-3.0 text shipped in LICENSE
+
+Provider metadata and artwork returned by iTunes/Apple, MusicBrainz, Cover Art
+Archive, Deezer, YouTube Music, JioSaavn, Shazam, Piped, Invidious, or other
+providers remains subject to each provider’s terms, ownership, and usage rights.
+Provider responses are not relicensed by DLYT. Artwork embedded in output requires
+appropriate permission for the intended use.
+
+No access-control, DRM, copyrighted-content, protected-stream, or license-violation
+feature is included.
