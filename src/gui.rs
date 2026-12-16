@@ -1,6 +1,15 @@
 #[cfg(feature = "gui")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Auto,
+    Single,
+    Playlist,
+}
+
+#[cfg(feature = "gui")]
 pub fn run() -> anyhow::Result<()> {
     use crate::model::{Id3Version, OutputFormat};
+    use std::rc::Rc;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,162 +21,219 @@ pub fn run() -> anyhow::Result<()> {
         eprintln!("DLYT is already running.");
         return Ok(());
     }
+    let rt = tokio::runtime::Handle::current();
     let app = AppWindow::new()?;
     let cancellation = Arc::new(AtomicBool::new(false));
-    let cancellation_start = cancellation.clone();
-    let weak = app.as_weak();
 
-    app.on_start_download(move || {
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        let url = app.get_url().trim().to_string();
-        if url.is_empty() {
-            app.set_status("Paste a YouTube link.".into());
-            return;
-        }
-        if !crate::youtube::valid_youtube_url(&url) {
-            app.set_status("Invalid YouTube watch/shorts/playlist URL.".into());
-            return;
-        }
-        let output_dir = {
-            let x = app.get_output_dir().trim().to_string();
-            if x.is_empty() {
-                crate::pipeline::downloads_dir()
-            } else {
-                std::path::PathBuf::from(x)
+    let start_download = {
+        let weak = app.as_weak();
+        let rt_start = rt.clone();
+        let cancellation_start = cancellation.clone();
+        Rc::new(move |url_override: Option<String>, mode: StartMode| {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            if app.get_running() {
+                return;
             }
-        };
-        let format = if app.get_format_index() == 1 {
-            OutputFormat::Flac
-        } else {
-            OutputFormat::Mp3
-        };
-        let id3_version = if app.get_id3_index() == 1 {
-            Id3Version::V24
-        } else {
-            Id3Version::V23
-        };
-        let playlist = app.get_playlist();
-        let review = app.get_review();
-        let no_metadata = app.get_no_metadata();
-        let skip_existing = app.get_skip_existing();
-        let resume = app.get_resume();
-        let jobs = (app.get_jobs_index() + 1).clamp(1, 4) as usize;
-        app.set_running(true);
-        app.set_progress(0);
-        app.set_status("Starting…".into());
-        let cancellation = cancellation_start.clone();
-        cancellation.store(false, Ordering::Relaxed);
-        let weak_progress = app.as_weak();
-        let progress: crate::pipeline::ProgressFn = Arc::new(move |e| {
-            let weak = weak_progress.clone();
-            let msg = format!("Track {}/{}: {}", e.track_index, e.track_total, e.message);
-            let pct = e.overall_percent;
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    app.set_progress(pct as i32);
-                    app.set_status(msg.into());
+            let url = url_override
+                .unwrap_or_else(|| app.get_url().to_string())
+                .trim()
+                .to_string();
+            if url.is_empty() {
+                return;
+            }
+            if !crate::youtube::valid_youtube_url(&url) {
+                // Don't spam errors while the user is still typing/pasting.
+                if url.contains("youtube.com/") || url.contains("youtu.be/") {
+                    app.set_status("That doesn't look like a complete YouTube link yet.".into());
+                }
+                return;
+            }
+
+            let modes_playlist = match mode {
+                StartMode::Single => false,
+                StartMode::Playlist => true,
+                StartMode::Auto => {
+                    let classified = crate::youtube::classify_youtube_url(&url);
+                    classified.is_playlist && crate::youtube::extract_youtube_id(&url).is_empty()
+                }
+            };
+            let playlist_mode = modes_playlist;
+            let source_url = if playlist_mode {
+                url.clone()
+            } else {
+                // Watch/shorts link (possibly with a list param): download the current track only.
+                crate::youtube::strip_playlist_from_watch_url(&url)
+            };
+            app.set_playlist_prompt(false);
+
+            let output_dir = crate::pipeline::downloads_dir();
+            let format = OutputFormat::Mp3;
+            let id3_version = Id3Version::V23;
+            app.set_running(true);
+            app.set_progress(0);
+            app.set_status(if playlist_mode {
+                "Playlist detected. Starting…".into()
+            } else {
+                "Video detected. Starting…".into()
+            });
+            let cancellation = cancellation_start.clone();
+            cancellation.store(false, Ordering::Relaxed);
+            let weak_progress = app.as_weak();
+            let progress: crate::pipeline::ProgressFn = Arc::new(move |e| {
+                let weak = weak_progress.clone();
+                let msg = format!("Track {}/{}: {}", e.track_index, e.track_total, e.message);
+                let pct = e.overall_percent;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        app.set_progress(pct as i32);
+                        app.set_status(msg.into());
+                    }
+                });
+            });
+            let weak_done = app.as_weak();
+            let weak_err = app.as_weak();
+            let cancellation_for_task = cancellation.clone();
+            let review_handler: Option<crate::pipeline::ReviewHandler> =
+                Some(Arc::new(|candidates, hints| {
+                    Box::pin(async move { review_candidates(candidates, hints).await })
+                }));
+            rt_start.spawn(async move {
+                let base = crate::pipeline::ProcessOptions {
+                    output_dir,
+                    format,
+                    id3_version,
+                    review: false, // adaptive: pipeline will ask only when confirmation is needed
+                    review_handler,
+                    no_metadata: false,
+                    skip_existing: false,
+                    cancellation: Some(cancellation_for_task),
+                    progress: Some(progress),
+                    ..Default::default()
+                };
+                let result = if playlist_mode {
+                    crate::pipeline::run_playlist(
+                        &source_url,
+                        crate::pipeline::PlaylistOptions {
+                            base,
+                            jobs: 1,
+                            resume: false,
+                            retry_failed: false,
+                            checkpoint_path: None,
+                        },
+                    )
+                    .await
+                    .map(|r| {
+                        let mut msg = format!(
+                            "Saved {} · skipped {} · failed {}\n{}",
+                            r.completed,
+                            r.skipped,
+                            r.failed,
+                            r.output_dir.display()
+                        );
+                        if !r.errors.is_empty() {
+                            msg.push_str("\n\nErrors:\n");
+                            msg.push_str(&r.errors.join("\n"));
+                        }
+                        (msg, r.outputs.len() as i32)
+                    })
+                } else {
+                    crate::pipeline::process_single_video(&source_url, base)
+                        .await
+                        .map(|t| (format!("Saved:\n{}", t.output_path.display()), 1))
+                };
+                match result {
+                    Ok((message, _count)) => {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak_done.upgrade() {
+                                app.set_running(false);
+                                app.set_progress(100);
+                                app.set_status(message.into());
+                                app.set_url("".into());
+                            }
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak_err.upgrade() {
+                                app.set_running(false);
+                                app.set_progress(0);
+                                app.set_status(format!("Error:\n{msg}").into());
+                            }
+                        });
+                    }
                 }
             });
+        })
+    };
+
+    let start_accept = start_download.clone();
+    let weak_accept = app.as_weak();
+    app.on_start_download(move || {
+        let text = weak_accept
+            .upgrade()
+            .map(|app| app.get_url().to_string())
+            .unwrap_or_default();
+        if prompt_for_playlist(weak_accept.upgrade().as_ref(), &text) {
+            return;
+        }
+        start_accept(None, StartMode::Auto);
+    });
+
+    let start_edited = start_download.clone();
+    let weak_edited = app.as_weak();
+    app.on_url_edited(move |text| {
+        let text = text.to_string();
+        // Auto-start when a full YouTube URL is pasted/entered.
+        if crate::youtube::valid_youtube_url(&text)
+            && !prompt_for_playlist(weak_edited.upgrade().as_ref(), &text)
+        {
+            start_edited(Some(text), StartMode::Auto);
+        }
+    });
+
+    let start_choice = start_download.clone();
+    let weak_choice = app.as_weak();
+    app.on_playlist_choice(move |choice| {
+        let url = weak_choice.upgrade().map(|app| {
+            app.set_playlist_prompt(false);
+            app.get_url().to_string()
         });
-        let weak_done = app.as_weak();
-        let weak_err = app.as_weak();
-        let cancellation_for_task = cancellation.clone();
-        let source_url = if playlist {
-            url.clone()
-        } else {
-            crate::youtube::strip_playlist_from_watch_url(&url)
-        };
-        let output_dir_clone = output_dir.clone();
-        let review_handler: Option<crate::pipeline::ReviewHandler> = if review {
-            Some(Arc::new(|candidates, hints| {
-                Box::pin(async move { review_candidates(candidates, hints).await })
-            }))
-        } else {
-            None
-        };
-        tokio::spawn(async move {
-            let base = crate::pipeline::ProcessOptions {
-                output_dir: output_dir_clone,
-                format,
-                id3_version,
-                review,
-                review_handler,
-                no_metadata,
-                skip_existing,
-                cancellation: Some(cancellation_for_task),
-                progress: Some(progress),
-                ..Default::default()
-            };
-            let result = if playlist {
-                crate::pipeline::run_playlist(
-                    &source_url,
-                    crate::pipeline::PlaylistOptions {
-                        base,
-                        jobs,
-                        resume,
-                        retry_failed: false,
-                        checkpoint_path: None,
-                    },
-                )
-                .await
-                .map(|r| {
-                    let mut msg = format!(
-                        "Saved {} + skipped {}; failed {}.\n{}",
-                        r.completed,
-                        r.skipped,
-                        r.failed,
-                        r.output_dir.display()
-                    );
-                    if !r.errors.is_empty() {
-                        msg.push_str("\n");
-                        msg.push_str(&r.errors.join("\n"));
-                    }
-                    (msg, r.outputs.len() as i32)
-                })
-                .map_err(anyhow::Error::from)
-            } else {
-                crate::pipeline::process_single_video(&source_url, base)
-                    .await
-                    .map(|t| (format!("Saved:\n{}", t.output_path.display()), 1))
-                    .map_err(anyhow::Error::from)
-            };
-            match result {
-                Ok((message, _count)) => {
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak_done.upgrade() {
-                            app.set_running(false);
-                            app.set_progress(100);
-                            app.set_status(message.into());
-                            app.set_url("".into());
-                        }
-                    });
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak_err.upgrade() {
-                            app.set_running(false);
-                            app.set_progress(0);
-                            app.set_status(format!("Error:\n{msg}").into());
-                        }
-                    });
-                }
-            }
-        });
+        match choice {
+            0 => start_choice(url, StartMode::Single),
+            1 => start_choice(url, StartMode::Playlist),
+            _ => {}
+        }
     });
 
     let cancellation_cancel = cancellation.clone();
     app.on_cancel(move || {
         cancellation_cancel.store(true, Ordering::Relaxed);
     });
-    app.run()?;
+    tokio::task::block_in_place(|| app.run())?;
     Ok(())
 }
 
 #[cfg(feature = "gui")]
 slint::include_modules!();
+
+/// When the pasted link is a watch/shorts URL that also carries a playlist,
+/// show the current-track vs whole-playlist prompt instead of guessing.
+#[cfg(feature = "gui")]
+fn prompt_for_playlist(app: Option<&AppWindow>, text: &str) -> bool {
+    let Some(app) = app else {
+        return false;
+    };
+    if crate::youtube::playlist_choice_needed(text) {
+        app.set_playlist_prompt(true);
+        app.set_status("Playlist detected. Choose current track or whole playlist.".into());
+        true
+    } else {
+        false
+    }
+}
 
 #[cfg(feature = "gui")]
 pub async fn review_candidates(
@@ -331,7 +397,7 @@ pub async fn review_candidates(
                 }
             }
             send_review(&tx_accept, Some(meta));
-            app_accept.window().hide();
+            let _ = app_accept.hide();
         });
 
         let app_cancel = app.clone();
@@ -339,7 +405,7 @@ pub async fn review_candidates(
         let first = candidates_for_ui.first().map(|c| c.meta.clone());
         app.on_cancel(move || {
             send_review(&tx_cancel, first.clone());
-            app_cancel.window().hide();
+            let _ = app_cancel.hide();
         });
         let app_source = app.clone();
         let source = crate::metadata::source_hint_candidate(&hints_for_ui);

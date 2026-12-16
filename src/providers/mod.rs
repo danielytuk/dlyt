@@ -8,6 +8,7 @@ pub mod youtube_music;
 use crate::model::{Provider, SourceHints, TrackMeta};
 use anyhow::Result;
 use reqwest::Client;
+use std::sync::OnceLock;
 
 pub const PROVIDER_ORDER: &[Provider] = &[
     Provider::Shazam,
@@ -29,14 +30,28 @@ pub const FALLBACK_ORDER: &[Provider] = &[
 /// Shared provider interface. Shazam uses audio recognition; other providers share query search.
 pub trait MetadataProvider {
     fn provider(&self) -> Provider;
-    async fn search(&self, query: &str, hints: &SourceHints) -> Result<Vec<TrackMeta>>;
+    fn search(
+        &self,
+        query: &str,
+        hints: &SourceHints,
+    ) -> impl std::future::Future<Output = Result<Vec<TrackMeta>>> + Send;
 }
 
 pub fn http_client() -> Result<Client> {
-    Ok(Client::builder()
-        .user_agent("DLYT/0.1 (+https://github.com/danielytuk/dlyt)")
-        .timeout(std::time::Duration::from_secs(25))
-        .build()?)
+    static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+    let built = CLIENT.get_or_init(|| {
+        Client::builder()
+            .user_agent("DLYT/0.1 (+https://github.com/danielytuk/dlyt)")
+            .timeout(std::time::Duration::from_secs(25))
+            .pool_max_idle_per_host(16)
+            .tcp_nodelay(true)
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    match built {
+        Ok(client) => Ok(client.clone()),
+        Err(err) => anyhow::bail!("build provider HTTP client: {err}"),
+    }
 }
 
 pub async fn search_provider(
@@ -45,14 +60,20 @@ pub async fn search_provider(
     query: &str,
     limit: usize,
 ) -> Result<Vec<TrackMeta>> {
-    match provider {
-        Provider::ITunes => itunes::search(client, query, limit).await,
-        Provider::MusicBrainz => musicbrainz::search(client, query, limit).await,
-        Provider::Deezer => deezer::search(client, query, limit).await,
-        Provider::YouTubeMusic => youtube_music::search(client, query, limit).await,
-        Provider::JioSaavn => jiosaavn::search(client, query, limit).await,
-        Provider::Shazam => Ok(Vec::new()), // Shazam is audio recognition, not a query provider.
-        _ => Ok(Vec::new()),
+    let fut = async {
+        match provider {
+            Provider::ITunes => itunes::search(client, query, limit).await,
+            Provider::MusicBrainz => musicbrainz::search(client, query, limit).await,
+            Provider::Deezer => deezer::search(client, query, limit).await,
+            Provider::YouTubeMusic => youtube_music::search(client, query, limit).await,
+            Provider::JioSaavn => jiosaavn::search(client, query, limit).await,
+            Provider::Shazam => Ok(Vec::new()), // Shazam is audio recognition, not a query provider.
+            _ => Ok(Vec::new()),
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(20), fut).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!("{} timed out after 20s", provider.name()),
     }
 }
 
@@ -126,7 +147,12 @@ pub async fn fetch_artwork(client: &Client, url: &str) -> Result<crate::model::A
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
         anyhow::bail!("unsupported artwork URL scheme");
     }
-    let response = client.get(parsed).send().await?.error_for_status()?;
+    let response = client
+        .get(parsed)
+        .timeout(std::time::Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?;
     let mime_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -137,9 +163,14 @@ pub async fn fetch_artwork(client: &Client, url: &str) -> Result<crate::model::A
         .unwrap_or("")
         .trim()
         .to_string();
-    let mut data = response.bytes().await?.to_vec();
-    if data.len() > 8 * 1024 * 1024 {
-        data.truncate(8 * 1024 * 1024);
+    if let Some(len) = response.content_length()
+        && len > 32 * 1024 * 1024
+    {
+        anyhow::bail!("artwork too large ({len} bytes)");
+    }
+    let data = response.bytes().await?.to_vec();
+    if data.len() > 32 * 1024 * 1024 {
+        anyhow::bail!("artwork too large ({} bytes)", data.len());
     }
     if data.is_empty() {
         anyhow::bail!("empty artwork");

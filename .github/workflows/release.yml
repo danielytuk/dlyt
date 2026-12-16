@@ -6,27 +6,49 @@ on:
       - "v*.*.*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   test:
-    name: Format, lint, tests
+    name: Format, lint, tests, feature matrix
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt,clippy
+
       - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux Slint build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev libclang-dev
+
       - name: Check formatting
         run: cargo fmt --all -- --check
+
       - name: Lint
-        run: cargo clippy --all-targets
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Test
         run: cargo test --all-targets
+
+      - name: Check without default features
+        run: cargo check --all-targets --no-default-features
+
+      - name: Check core non-GUI feature set
+        run: cargo check --all-targets --no-default-features --features mp3,flac,youtube,shazam
+
+      - name: Check GUI-only feature set
+        run: cargo check --all-targets --no-default-features --features gui
 
   build:
     name: Build ${{ matrix.target }}
@@ -54,10 +76,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Install Linux Slint build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -66,29 +93,36 @@ jobs:
             build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libfreetype-dev libssl-dev libclang-dev
+
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
       - name: Package raw binary + checksum
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist checksums
           cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "dist/${{ matrix.asset }}"
           chmod +x "dist/${{ matrix.asset }}" || true
-          if command -v sha256sum; then
+          if command -v sha256sum >/dev/null; then
             (cd dist && sha256sum "${{ matrix.asset }}") > "checksums/${{ matrix.asset }}.sha256"
           else
             (cd dist && shasum -a 256 "${{ matrix.asset }}") > "checksums/${{ matrix.asset }}.sha256"
           fi
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: binary-${{ matrix.target }}
           path: dist/${{ matrix.asset }}
+          if-no-files-found: error
+
       - name: Upload checksum
         uses: actions/upload-artifact@v4
         with:
           name: checksum-${{ matrix.target }}
           path: checksums/${{ matrix.asset }}.sha256
+          if-no-files-found: error
 
   checksums:
     name: SHA256SUMS
@@ -98,26 +132,34 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
       - name: Build SHA256SUMS
         run: |
+          set -euo pipefail
           find artifacts -name '*.sha256' -type f -print0 | sort -z | xargs -0 cat > SHA256SUMS
           sort -k2 -o SHA256SUMS SHA256SUMS
           cat SHA256SUMS
+
       - name: Upload SHA256SUMS artifact
         uses: actions/upload-artifact@v4
         with:
           name: sha256sums
           path: SHA256SUMS
+          if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: [test, build, checksums]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
       - uses: actions/checkout@v4
+
       - name: Verify release version + artifacts
         shell: bash
         run: |
@@ -139,6 +181,7 @@ jobs:
           for asset in "${required[@]}"; do test -f "release/$asset"; done
           test -f release/SHA256SUMS
           (cd release && sha256sum -c SHA256SUMS)
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -29,7 +29,7 @@ pub fn decode_to_44k_stereo(path: &Path) -> Result<Vec<f32>> {
 pub fn decode_to_44k_stereo_detailed(path: &Path) -> Result<DecodedAudio> {
     let source =
         decode_native(path).with_context(|| format!("failed to decode {}", path.display()))?;
-    let stereo = to_stereo_interleaved(&source.samples, source.channels);
+    let stereo = into_stereo_interleaved(source.samples, source.channels);
     let stereo_rate = source.sample_rate;
     let resampled = resample_interleaved_stereo(stereo, stereo_rate, TARGET_SAMPLE_RATE)?;
     Ok(DecodedAudio {
@@ -37,6 +37,184 @@ pub fn decode_to_44k_stereo_detailed(path: &Path) -> Result<DecodedAudio> {
         sample_rate: TARGET_SAMPLE_RATE,
         channels: TARGET_CHANNELS,
     })
+}
+
+/// Result of a strict, allocation-light Symphonia decode probe used to verify
+/// that a downloaded file is genuine, complete, decodable audio.
+#[derive(Debug, Clone)]
+pub struct AudioProbe {
+    pub container: String,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub decoded_frames: u64,
+    pub expected_frames: Option<u64>,
+    pub packets: u64,
+    pub failed_packets: u64,
+    pub truncated: bool,
+    pub duration_seconds: f32,
+}
+
+/// Decode every packet without retaining samples, counting frames and errors.
+/// Unlike the conversion path, this does not silently ignore decoder failures.
+pub fn probe_audio(path: &Path) -> Result<AudioProbe> {
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::errors::Error as SymphoniaError;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let container = {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        let mut f = File::open(path)?;
+        let n = f.read(&mut head).unwrap_or(0);
+        detect_container(&head[..n]).to_string()
+    };
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let hint = Hint::new();
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("unsupported audio container: {e}"))?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .cloned()
+        .ok_or_else(|| anyhow!("no default audio track"))?;
+    let track_id = track.id;
+    let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
+    let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
+    let expected_frames = track.codec_params.n_frames.filter(|n| *n > 0);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| anyhow!("unsupported audio codec: {e}"))?;
+
+    let mut decoded_frames = 0u64;
+    let mut packets = 0u64;
+    let mut failed_packets = 0u64;
+    let mut truncated = false;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(ref e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                // Symphonia's format readers signal normal end-of-stream with
+                // UnexpectedEof; Interrupted is retried by reading again.
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                truncated = true;
+                last_error = Some("decoder reset required".into());
+                break;
+            }
+            Err(err) => {
+                truncated = true;
+                last_error = Some(err.to_string());
+                break;
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        packets += 1;
+        match decoder.decode(&packet) {
+            Ok(decoded) => {
+                let spec = *decoded.spec();
+                if sample_rate == 0 {
+                    sample_rate = spec.rate;
+                }
+                decoded_frames += decoded.frames() as u64;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                failed_packets += 1;
+                truncated = true;
+                last_error = Some("decoder reset required".into());
+                break;
+            }
+            Err(err) => {
+                failed_packets += 1;
+                last_error = Some(err.to_string());
+                if failed_packets > 64 {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if sample_rate == 0 {
+        return Err(anyhow!(
+            "unknown sample rate{}",
+            last_error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(expected) = expected_frames {
+        let tolerance = (sample_rate as u64 / 2).max(2048);
+        if decoded_frames + tolerance < expected {
+            truncated = true;
+        }
+    }
+    let duration_seconds = decoded_frames as f64 / sample_rate as f64;
+    Ok(AudioProbe {
+        container,
+        sample_rate,
+        channels,
+        decoded_frames,
+        expected_frames,
+        packets,
+        failed_packets,
+        truncated,
+        duration_seconds: duration_seconds as f32,
+    })
+}
+
+fn detect_container(head: &[u8]) -> &'static str {
+    let trimmed: &[u8] = {
+        let mut i = 0;
+        while i < head.len() && head[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        &head[i..]
+    };
+    if trimmed.starts_with(b"ID3")
+        || (trimmed.len() >= 2 && trimmed[0] == 0xFF && (trimmed[1] & 0xE0) == 0xE0)
+    {
+        return "mp3";
+    }
+    if trimmed.len() >= 8 && &trimmed[4..8] == b"ftyp" {
+        return "mp4";
+    }
+    if trimmed.len() >= 4 && trimmed[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return "webm";
+    }
+    if trimmed.starts_with(b"OggS") {
+        return "ogg";
+    }
+    if trimmed.starts_with(b"fLaC") {
+        return "flac";
+    }
+    if trimmed.len() >= 12 && &trimmed[0..4] == b"RIFF" && &trimmed[8..12] == b"WAVE" {
+        return "wav";
+    }
+    "audio"
 }
 
 struct NativeDecoded {
@@ -76,9 +254,16 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
         .sample_rate
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
     let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
+    let capacity_hint = track
+        .codec_params
+        .n_frames
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(channels.max(1)))
+        .map(|n| n.min(16_000_000))
+        .unwrap_or(0);
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut samples = Vec::new();
+    let mut samples = Vec::with_capacity(capacity_hint);
 
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
@@ -107,32 +292,39 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
     })
 }
 
-pub fn to_stereo_interleaved(input: &[f32], channels: usize) -> Vec<f32> {
+fn into_stereo_interleaved(input: Vec<f32>, channels: usize) -> Vec<f32> {
     let channels = channels.max(1);
     if channels == 2 {
-        return input.to_vec();
+        return input;
+    }
+    if channels == 1 {
+        let frames = input.len();
+        let mut out = Vec::with_capacity(frames * 2);
+        for sample in input {
+            out.push(sample);
+            out.push(sample);
+        }
+        return out;
     }
     let frames = input.len() / channels;
     let mut out = Vec::with_capacity(frames * 2);
     for frame in 0..frames {
         let base = frame * channels;
-        if channels == 1 {
-            let v = input[base];
-            out.push(v);
-            out.push(v);
-        } else {
-            let left = input[base];
-            let right = input[base + 1];
-            out.push(left);
-            out.push(right);
-        }
+        out.push(input[base]);
+        out.push(input[base + 1]);
     }
     out
 }
 
+pub fn to_stereo_interleaved(input: &[f32], channels: usize) -> Vec<f32> {
+    into_stereo_interleaved(input.to_vec(), channels)
+}
+
 pub fn stereo_to_mono(stereo: &[f32]) -> Vec<f32> {
     stereo
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|x| ((x[0] + x[1]) * 0.5).clamp(-1.0, 1.0))
         .collect()
 }
@@ -217,20 +409,14 @@ pub fn resample_interleaved(
 
     let expected = ((frames as f64 * ratio).round() as usize).max(1);
     let out_frames = output_planar
-        .get(0)
+        .first()
         .map(|x| x.len())
         .unwrap_or(0)
         .min(expected.max(1));
     let mut out = Vec::with_capacity(out_frames * channels);
     for frame in 0..out_frames {
-        for ch in 0..channels {
-            out.push(
-                output_planar[ch]
-                    .get(frame)
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(-1.0, 1.0),
-            );
+        for ch in output_planar.iter().take(channels) {
+            out.push(ch.get(frame).copied().unwrap_or(0.0).clamp(-1.0, 1.0));
         }
     }
     Ok(out)
@@ -239,16 +425,27 @@ pub fn resample_interleaved(
 /// Simple bounded 16 kHz mono resampling for fingerprinting. Shazam recognition is robust to
 /// linear interpolation; output encoding uses rubato above.
 pub fn samples_16k_mono(stereo_44k: &[f32]) -> Vec<f32> {
-    let mono = stereo_to_mono(stereo_44k);
+    let frames = stereo_44k.len() / 2;
+    let mono_at = |idx: usize| -> f32 {
+        if idx >= frames {
+            return 0.0;
+        }
+        let base = idx * 2;
+        ((stereo_44k[base] + stereo_44k[base + 1]) * 0.5).clamp(-1.0, 1.0)
+    };
     let ratio = TARGET_SAMPLE_RATE as f32 / 16_000.0;
-    let out_len = (mono.len() as f32 / ratio).floor() as usize;
+    let out_len = (frames as f32 / ratio).floor() as usize;
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
         let src = i as f32 * ratio;
         let idx = src.floor() as usize;
         let frac = src - idx as f32;
-        let a = mono.get(idx).copied().unwrap_or(0.0);
-        let b = mono.get(idx + 1).copied().unwrap_or(a);
+        let a = mono_at(idx);
+        let b = if idx + 1 < frames {
+            mono_at(idx + 1)
+        } else {
+            a
+        };
         out.push((a + (b - a) * frac).clamp(-1.0, 1.0));
     }
     out
@@ -313,33 +510,28 @@ pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
         .build()
         .map_err(|e| anyhow!("LAME build: {e}"))?;
 
-    let pcm = f32_to_i16(stereo_44k);
     let frames_per_chunk = 1152;
     let samples_per_chunk = frames_per_chunk * TARGET_CHANNELS;
     let mut encoded = Vec::new();
-    for chunk in pcm.chunks(samples_per_chunk) {
-        let owned;
-        let input = if chunk.len() == samples_per_chunk {
-            chunk
-        } else {
-            owned = {
-                let mut x = chunk.to_vec();
-                x.resize(samples_per_chunk, 0);
-                x
-            };
-            &owned
-        };
+    let mut input = Vec::<i16>::with_capacity(samples_per_chunk);
+    for chunk in stereo_44k.chunks(samples_per_chunk) {
+        input.clear();
+        input.extend(chunk.iter().map(|x| {
+            let clamped = x.clamp(-1.0, 1.0);
+            (clamped * i16::MAX as f32).round() as i16
+        }));
+        if input.len() < samples_per_chunk {
+            input.resize(samples_per_chunk, 0);
+        }
         let mut out_buf =
             Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(frames_per_chunk));
         let encoded_size = encoder
-            .encode(InterleavedPcm(input), out_buf.spare_capacity_mut())
+            .encode(InterleavedPcm(&input), out_buf.spare_capacity_mut())
             .map_err(|e| anyhow!("LAME encode: {e}"))?;
         unsafe {
             out_buf.set_len(out_buf.len() + encoded_size);
         }
-        let out_len_before = encoded.len();
         encoded.extend_from_slice(&out_buf);
-        let _ = out_len_before;
     }
     let mut tail = Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(0));
     let flushed = encoder
@@ -362,9 +554,12 @@ pub fn encode_flac(stereo_44k: &[f32], output: &Path) -> Result<()> {
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
 
-    let pcm_i32 = f32_to_i16(stereo_44k)
-        .into_iter()
-        .map(i32::from)
+    let pcm_i32 = stereo_44k
+        .iter()
+        .map(|x| {
+            let clamped = x.clamp(-1.0, 1.0);
+            ((clamped * i16::MAX as f32).round() as i16) as i32
+        })
         .collect::<Vec<_>>();
     let config = flacenc::config::Encoder::default()
         .into_verified()

@@ -1,5 +1,9 @@
-use anyhow::{Context, Result, anyhow};
+#[cfg(feature = "updater")]
+use anyhow::Context;
+use anyhow::{Result, anyhow};
+#[cfg(feature = "updater")]
 use serde::Deserialize;
+#[cfg(feature = "updater")]
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -16,6 +20,7 @@ pub struct UpdateInfo {
     pub release_notes: String,
 }
 
+#[cfg(feature = "updater")]
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
@@ -25,6 +30,7 @@ struct GitHubRelease {
     prerelease: Option<bool>,
     assets: Vec<GitHubAsset>,
 }
+#[cfg(feature = "updater")]
 #[derive(Debug, Deserialize, Clone)]
 struct GitHubAsset {
     name: String,
@@ -155,7 +161,7 @@ async fn check_for_update_impl(
         }
     };
     releases.retain(|r| !r.draft.unwrap_or(false) && !r.prerelease.unwrap_or(false));
-    releases.sort_by(|a, b| release_version(b).cmp(&release_version(a)));
+    releases.sort_by_key(|a| std::cmp::Reverse(release_version(a)));
     let Some(release) = releases.into_iter().next() else {
         return Ok(UpdateInfo {
             current_version,
@@ -368,6 +374,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
 }
 
+#[cfg(feature = "updater")]
 fn read_only_or_package_manager_reason() -> Option<String> {
     if let Ok(exe) = std::env::current_exe() {
         let exe_s = exe.display().to_string();
@@ -401,13 +408,14 @@ fn read_only_or_package_manager_reason() -> Option<String> {
     None
 }
 
+#[cfg(feature = "updater")]
 fn restart_process(current_exe: &Path) -> Result<()> {
     let args = std::env::args_os()
         .skip(1)
         .filter(|x| x != "update")
         .collect::<Vec<_>>();
-    let _ = args;
     std::process::Command::new(current_exe)
+        .args(&args)
         .spawn()
         .context("restart after update")?;
     std::process::exit(0);

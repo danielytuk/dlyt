@@ -1,4 +1,6 @@
 pub mod audio;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod learning;
 pub mod matching;
 pub mod metadata;

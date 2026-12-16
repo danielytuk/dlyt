@@ -3,7 +3,12 @@ use crate::matching::{
 };
 use crate::model::{Provider, TrackMeta};
 use anyhow::Result;
+use regex::Regex;
 use serde_json::Value;
+use std::sync::LazyLock;
+
+static ARTWORK_SIZE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)/\d+x\d+bb\.(jpg|png)$").unwrap());
 
 pub async fn search(client: &reqwest::Client, query: &str, limit: usize) -> Result<Vec<TrackMeta>> {
     search_artist_title(client, "", query, limit).await
@@ -144,27 +149,27 @@ pub async fn enrich_after_user_choice_itunes(
     let mut meta = anchor.clone();
     let mut chosen: Option<Value> = None;
 
-    if let Some(isrc) = crate::model::nonempty_isrc(&meta.isrc) {
-        if let Ok(data) = itunes_search(client, &format!("isrc:{isrc}"), 8).await {
-            chosen = data
-                .get("results")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .cloned();
-        }
+    if let Some(isrc) = crate::model::nonempty_isrc(&meta.isrc)
+        && let Ok(data) = itunes_search(client, &format!("isrc:{isrc}"), 8).await
+    {
+        chosen = data
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .cloned();
     }
     if chosen.is_none() && !meta.artist.is_empty() && !meta.title.is_empty() {
         let terms = itunes_search_variants(&meta.artist, &meta.title);
-        if let Some(term) = terms.first() {
-            if let Ok(data) = itunes_search(client, term, 10).await {
-                let res = data
-                    .get("results")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                chosen = pick_best_itunes_result(&res, &meta.artist, &meta.title)
-                    .or_else(|| res.first().cloned());
-            }
+        if let Some(term) = terms.first()
+            && let Ok(data) = itunes_search(client, term, 10).await
+        {
+            let res = data
+                .get("results")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            chosen = pick_best_itunes_result(&res, &meta.artist, &meta.title)
+                .or_else(|| res.first().cloned());
         }
     }
 
@@ -176,17 +181,15 @@ pub async fn enrich_after_user_choice_itunes(
             .get("itunes_track_id")
             .cloned()
             .unwrap_or_default();
-        if !track_id.is_empty() {
-            if let Ok(data) = itunes_lookup(client, &track_id).await {
-                if let Some(item) = data
-                    .get("results")
-                    .and_then(Value::as_array)
-                    .and_then(|a| a.first())
-                {
-                    let incoming = meta_from_itunes_item(item);
-                    meta = crate::matching::merge_meta_scoped(&meta, &incoming, true, false);
-                }
-            }
+        if !track_id.is_empty()
+            && let Ok(data) = itunes_lookup(client, &track_id).await
+            && let Some(item) = data
+                .get("results")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+        {
+            let incoming = meta_from_itunes_item(item);
+            meta = crate::matching::merge_meta_scoped(&meta, &incoming, true, false);
         }
     }
     meta.album = clean_album_name(&meta.album);
@@ -322,8 +325,9 @@ pub fn upgrade_artwork_url(artwork_url: &str) -> String {
     if artwork_url.is_empty() {
         return String::new();
     }
-    let re = regex::Regex::new(r"(?i)/\d+x\d+bb\.(jpg|png)$").unwrap();
-    let upgraded = re.replace(artwork_url, "/1200x1200bb.${1}").to_string();
+    let upgraded = ARTWORK_SIZE_RE
+        .replace(artwork_url, "/1200x1200bb.${1}")
+        .to_string();
     if upgraded != artwork_url {
         return upgraded;
     }

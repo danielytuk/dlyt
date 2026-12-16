@@ -1,20 +1,11 @@
-mod audio;
-#[cfg(feature = "gui")]
-mod gui;
-mod learning;
-mod matching;
-mod metadata;
-mod model;
-mod pipeline;
-mod providers;
-mod review;
-mod scoring;
-mod tagging;
-mod updater;
-mod youtube;
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use dlyt::{
+    audio, learning, matching, metadata, model, pipeline, providers, review, tagging, updater,
+    youtube,
+};
 use model::{Id3Version, OutputFormat};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::AtomicBool};
@@ -30,6 +21,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Commands {
     /// Download a publicly accessible YouTube video/short, or a playlist.
     Download {
@@ -58,6 +50,21 @@ enum Commands {
         retry_failed: bool,
         #[arg(long)]
         checkpoint: Option<PathBuf>,
+        /// Optional cookies.txt file for age-restricted/private videos.
+        #[arg(long)]
+        cookies: Option<PathBuf>,
+        /// Optional HTTP/SOCKS proxy URL (for example http://127.0.0.1:8080).
+        #[arg(long)]
+        proxy: Option<String>,
+        /// Enable the optional external yt-dlp engine as a fallback.
+        #[arg(long)]
+        ytdlp: bool,
+        /// Allow the opt-in music-catalog substitute recording as a last resort.
+        #[arg(long)]
+        allow_catalog: bool,
+        /// Total acquisition budget in seconds.
+        #[arg(long, default_value_t = 90)]
+        download_budget: u64,
     },
     /// Convert a local audio file to MP3/FLAC, optionally identifying metadata.
     Convert {
@@ -173,10 +180,33 @@ impl From<CliId3Version> for Id3Version {
     }
 }
 
+#[cfg(windows)]
+fn hide_console_window() {
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleWindow() -> *mut core::ffi::c_void;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn ShowWindow(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
+        }
+        let hwnd = GetConsoleWindow();
+        if !hwnd.is_null() {
+            let _ = ShowWindow(hwnd, 0); // SW_HIDE
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Commands::Gui) {
+    let command = cli.command.unwrap_or(Commands::Gui);
+    if matches!(command, Commands::Gui) {
+        #[cfg(windows)]
+        hide_console_window();
+    }
+    match command {
         Commands::Download {
             url,
             format,
@@ -191,13 +221,18 @@ async fn main() -> Result<()> {
             resume,
             retry_failed,
             checkpoint,
+            cookies,
+            proxy,
+            ytdlp,
+            allow_catalog,
+            download_budget,
         } => {
             let mut playlist = playlist;
             let mut raw_url = url.clone();
-            if youtube::classify_youtube_url(&raw_url).is_playlist && !playlist && !single {
+            if youtube::playlist_choice_needed(&raw_url) && !playlist && !single {
                 println!("Playlist link detected.");
-                println!("[1] Download full playlist");
-                println!("[2] Single video only");
+                println!("[1] Download whole playlist");
+                println!("[2] Current track only");
                 println!("[3] Cancel");
                 match review::read_line("Choice [2]")?
                     .as_deref()
@@ -236,6 +271,11 @@ async fn main() -> Result<()> {
                 skip_existing,
                 progress: Some(progress),
                 cancellation: Some(cancellation),
+                cookies,
+                proxy,
+                allow_ytdlp: ytdlp,
+                allow_catalog,
+                download_budget_secs: download_budget,
                 ..Default::default()
             };
             if playlist {
@@ -296,9 +336,14 @@ async fn main() -> Result<()> {
         }
         Commands::Metadata { url } => {
             let work = pipeline::temp_work_dir_public();
-            let _ = std::fs::create_dir_all(&work);
+            tokio::fs::create_dir_all(&work).await?;
             let downloaded = youtube::download_audio(&url, &work).await?;
-            let decoded = audio::decode_to_44k_stereo_detailed(&downloaded.path)?;
+            let decode_path = downloaded.path.clone();
+            let decoded = tokio::task::spawn_blocking(move || {
+                audio::decode_to_44k_stereo_detailed(&decode_path)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("audio decode worker: {e}"))??;
             let hints = metadata::hints_from_title(
                 &downloaded.title,
                 &downloaded.channel,
@@ -339,7 +384,7 @@ async fn main() -> Result<()> {
                 println!("\nChosen:");
                 print_meta_summary(&chosen);
             }
-            let _ = std::fs::remove_dir_all(work);
+            let _ = tokio::fs::remove_dir_all(&work).await;
         }
         Commands::Tag {
             path,
@@ -374,7 +419,11 @@ async fn main() -> Result<()> {
             } else {
                 OutputFormat::Mp3
             };
-            let mut meta = read_existing_tags(&path, format);
+            let read_path = path.clone();
+            let mut meta =
+                tokio::task::spawn_blocking(move || read_existing_tags(&read_path, format))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("tag read worker: {e}"))?;
             if let Some(v) = title {
                 meta.title = v;
             }
@@ -431,7 +480,7 @@ async fn main() -> Result<()> {
                 meta.lyrics = v;
             }
             if let Some(art_path) = artwork {
-                let data = std::fs::read(&art_path)?;
+                let data = tokio::fs::read(&art_path).await?;
                 let mime = tagging::guess_mime(&data).to_string();
                 meta.artwork = Some(model::Artwork {
                     data,
@@ -443,7 +492,13 @@ async fn main() -> Result<()> {
             if meta.album_artist.trim().is_empty() {
                 meta.album_artist = meta.artist.clone();
             }
-            tagging::write_tags(&path, &meta, format, id3_version.into())?;
+            let tag_path = path.clone();
+            let tag_version = id3_version.into();
+            tokio::task::spawn_blocking(move || {
+                tagging::write_tags(&tag_path, &meta, format, tag_version)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("tag worker: {e}"))??;
             println!("Tagged: {}", path.display());
         }
         Commands::Learning { command } => match command {
@@ -461,6 +516,14 @@ async fn main() -> Result<()> {
             repo_owner,
             repo_name,
         } => {
+            if check {
+                println!("[components]\n{}", youtube::components::status());
+            } else {
+                println!(
+                    "[components]\n{}",
+                    youtube::components::force_refresh().await
+                );
+            }
             let result =
                 updater::check_for_update(repo_owner.as_deref(), repo_name.as_deref()).await?;
             if check {
@@ -475,7 +538,7 @@ async fn main() -> Result<()> {
         Commands::Gui => {
             #[cfg(feature = "gui")]
             {
-                crate::gui::run()?;
+                dlyt::gui::run()?;
             }
             #[cfg(not(feature = "gui"))]
             {
@@ -500,6 +563,13 @@ async fn main() -> Result<()> {
                 "providers=Shazam,iTunes/Apple,MusicBrainz,Deezer,YouTube Music,JioSaavn; output=MP3,FLAC; id3=ID3v2.3,ID3v2.4"
             );
             println!("data_dir={}", learning::data_dir().display());
+            println!("{}", youtube::components::status());
+            println!(
+                "challenge_solver=embedded-QuickJS/EJS native-resilience=visitor-reroll+solver+safe-gate"
+            );
+            println!(
+                "source_ladder=native(VISIONOS→IOS_PRODUCER) → yt-dlp(optional) → configured-endpoint → samplecut → gendownload → tubeoffline/ivigo → invidious → piped → music-catalog(opt-in)"
+            );
         }
     }
     Ok(())
@@ -539,13 +609,16 @@ async fn convert_local(
     no_metadata: bool,
 ) -> Result<PathBuf> {
     let work = pipeline::temp_work_dir_public();
-    std::fs::create_dir_all(&work)?;
+    tokio::fs::create_dir_all(&work).await?;
     let output_dir_clone = output_dir.clone();
     let extension = format.extension();
     let safe =
-        matching::sanitize_filename(&path.file_stem().and_then(|x| x.to_str()).unwrap_or("audio"));
-    let tmp = work.join(format!("converted.{extension}"));
-    let decoded = audio::decode_to_44k_stereo_detailed(path)?;
+        matching::sanitize_filename(path.file_stem().and_then(|x| x.to_str()).unwrap_or("audio"));
+    let decode_path = path.to_path_buf();
+    let decoded =
+        tokio::task::spawn_blocking(move || audio::decode_to_44k_stereo_detailed(&decode_path))
+            .await
+            .map_err(|e| anyhow::anyhow!("audio decode worker: {e}"))??;
     let mut meta = model::TrackMeta::new(model::Provider::Unknown);
     meta.title = safe.clone();
     meta.source_url = path.display().to_string();
@@ -566,22 +639,35 @@ async fn convert_local(
             meta.source_url = path.display().to_string();
         }
     }
-    let output_path = matching::unique_path_reserve(
-        &output_dir_clone,
-        &meta.output_stem(None, None),
-        extension,
-        None,
-    )?;
+    let reserve_dir = output_dir_clone.clone();
+    let reserve_stem = meta.output_stem(None, None);
+    let output_path = tokio::task::spawn_blocking(move || {
+        matching::unique_path_reserve(&reserve_dir, &reserve_stem, extension, None)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("output path worker: {e}"))??;
     let render_tmp = output_dir_clone.join(format!(
         ".dlyt-render-{}.{}",
         uuid::Uuid::new_v4(),
         extension
     ));
-    audio::encode_audio(&decoded.samples, &render_tmp, format)?;
-    tagging::write_tags(&render_tmp, &meta, format, id3_version)?;
-    std::fs::rename(render_tmp, &output_path)?;
-    let _ = tmp;
-    let _ = std::fs::remove_dir_all(work);
+    let render_tmp_worker = render_tmp.clone();
+    let output_path_worker = output_path.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let result = (|| -> Result<()> {
+            audio::encode_audio(&decoded.samples, &render_tmp_worker, format)?;
+            tagging::write_tags(&render_tmp_worker, &meta, format, id3_version)?;
+            std::fs::rename(&render_tmp_worker, &output_path_worker)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&render_tmp_worker);
+        }
+        result
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("render worker: {e}"))??;
+    let _ = tokio::fs::remove_dir_all(&work).await;
     Ok(output_path)
 }
 
@@ -589,36 +675,36 @@ fn read_existing_tags(path: &std::path::Path, format: OutputFormat) -> model::Tr
     let mut m = model::TrackMeta::new(model::Provider::User);
     match format {
         OutputFormat::Flac => {
-            if let Ok(tag) = metaflac::Tag::read_from_path(path) {
-                if let Some(vc) = tag.vorbis_comments() {
-                    let get = |k: &str| {
-                        vc.comments
-                            .get(k)
-                            .and_then(|x| x.first())
-                            .cloned()
-                            .unwrap_or_default()
-                    };
-                    m.title = get("TITLE");
-                    m.artist = get("ARTIST");
-                    m.album = get("ALBUM");
-                    m.album_artist = get("ALBUMARTIST");
-                    m.release_date = get("DATE");
-                    m.year = m.release_date.chars().take(4).collect();
-                    m.genre = get("GENRE");
-                    m.track_number = get("TRACKNUMBER");
-                    m.track_total = get("TRACKTOTAL").if_empty(get("TOTALTRACKS"));
-                    m.disc_number = get("DISCNUMBER");
-                    m.disc_total = get("DISCTOTAL").if_empty(get("TOTALDISCS"));
-                    m.isrc = get("ISRC");
-                    m.composer = get("COMPOSER");
-                    m.label = get("LABEL");
-                    m.copyright = get("COPYRIGHT");
-                    m.bpm = get("BPM");
-                    m.key = get("KEY");
-                    m.remixer = get("REMIXER");
-                    m.lyrics = get("LYRICS");
-                    m.source_url = get("SOURCEURL");
-                }
+            if let Ok(tag) = metaflac::Tag::read_from_path(path)
+                && let Some(vc) = tag.vorbis_comments()
+            {
+                let get = |k: &str| {
+                    vc.comments
+                        .get(k)
+                        .and_then(|x| x.first())
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                m.title = get("TITLE");
+                m.artist = get("ARTIST");
+                m.album = get("ALBUM");
+                m.album_artist = get("ALBUMARTIST");
+                m.release_date = get("DATE");
+                m.year = m.release_date.chars().take(4).collect();
+                m.genre = get("GENRE");
+                m.track_number = get("TRACKNUMBER");
+                m.track_total = get("TRACKTOTAL").if_empty(get("TOTALTRACKS"));
+                m.disc_number = get("DISCNUMBER");
+                m.disc_total = get("DISCTOTAL").if_empty(get("TOTALDISCS"));
+                m.isrc = get("ISRC");
+                m.composer = get("COMPOSER");
+                m.label = get("LABEL");
+                m.copyright = get("COPYRIGHT");
+                m.bpm = get("BPM");
+                m.key = get("KEY");
+                m.remixer = get("REMIXER");
+                m.lyrics = get("LYRICS");
+                m.source_url = get("SOURCEURL");
             }
         }
         OutputFormat::Mp3 => {

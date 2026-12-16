@@ -58,9 +58,7 @@ pub fn score_candidates_with_options(
         let mut sorted_others: Vec<f32> = raw_scores
             .iter()
             .enumerate()
-            .filter(|(j, _)| {
-                *j != i && independently_agrees(&scored[i].meta, &scored[*j].meta) == false
-            })
+            .filter(|(j, _)| *j != i && !independently_agrees(&scored[i].meta, &scored[*j].meta))
             .map(|(_, s)| *s)
             .collect();
         // Conflicting near-duplicates reduce margin; unrelated weak results don't poison a strong match.
@@ -235,10 +233,11 @@ pub fn hard_identity_match(m: &TrackMeta, candidates: &[ScoredCandidate]) -> boo
 
 pub fn provider_id_match(a: &TrackMeta, b: &TrackMeta) -> bool {
     for key in a.provider_ids.keys().chain(b.provider_ids.keys()) {
-        if let (Some(av), Some(bv)) = (a.provider_ids.get(key), b.provider_ids.get(key)) {
-            if !av.trim().is_empty() && av.trim() == bv.trim() {
-                return true;
-            }
+        if let (Some(av), Some(bv)) = (a.provider_ids.get(key), b.provider_ids.get(key))
+            && !av.trim().is_empty()
+            && av.trim() == bv.trim()
+        {
+            return true;
         }
     }
     false
@@ -451,12 +450,10 @@ fn score_one(
         .existing_tags
         .get("isrc")
         .and_then(|x| nonempty_isrc(x))
+        && let Some(other) = nonempty_isrc(&meta.isrc)
+        && isrc != other
     {
-        if let Some(other) = nonempty_isrc(&meta.isrc) {
-            if isrc != other {
-                blocking_conflicts.push(format!("ISRC conflict: {isrc} vs {other}"));
-            }
-        }
+        blocking_conflicts.push(format!("ISRC conflict: {isrc} vs {other}"));
     }
 
     // Existing incomplete conflicts are retained.
@@ -640,11 +637,11 @@ pub fn source_hint_support(meta: &TrackMeta, hints: &SourceHints) -> f32 {
         score += artist_similarity(&hints.channel, &meta.artist).min(1.0);
         n += 1.0;
     }
-    if let Some(album) = hints.existing_tags.get("album").filter(|x| !x.is_empty()) {
-        if !meta.album.is_empty() {
-            score += text_similarity(album, &meta.album);
-            n += 1.0;
-        }
+    if let Some(album) = hints.existing_tags.get("album").filter(|x| !x.is_empty())
+        && !meta.album.is_empty()
+    {
+        score += text_similarity(album, &meta.album);
+        n += 1.0;
     }
     if hints.duration_seconds.is_some() && duration_from_extra(meta).is_some() {
         score += duration_compatibility_hints(hints.duration_seconds, duration_from_extra(meta))

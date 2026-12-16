@@ -1,62 +1,73 @@
-import { Button, CheckBox, ComboBox, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
-    title: "DLYT — YouTube / Music";
-    width: 620px;
-    height: 430px;
+    title: "DLYT";
+    icon: @image-url("../../icon.ico");
+    width: 560px;
+    height: 240px;
     background: #121623;
 
     in-out property <string> url: "";
-    in-out property <string> output-dir: "";
-    in-out property <bool> playlist: false;
-    in-out property <bool> review: false;
-    in-out property <bool> no-metadata: false;
-    in-out property <bool> skip-existing: false;
-    in-out property <bool> resume: false;
-    in-out property <int> jobs-index: 0;
-    in-out property <string> status: "Paste a YouTube link. Publicly accessible or explicitly authorized content only.";
+    in-out property <string> status: "Paste a YouTube link — download starts automatically.";
     in-out property <int> progress: 0;
-    in-out property <int> format-index: 0;
-    in-out property <int> id3-index: 0;
     in-out property <bool> running: false;
+    in-out property <bool> busy: false;
+    in-out property <bool> playlist-prompt: false;
 
     callback start-download();
     callback cancel();
+    callback url-edited(string);
+    callback playlist-choice(int);
 
     VerticalLayout {
-        padding: 14px;
-        spacing: 10px;
+        padding: 18px;
+        spacing: 12px;
 
-        Text { text: "DLYT"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
-        Text { text: "Lightweight native-Rust music downloader + tagger"; color: #AAB1C3; }
+        Text { text: "DLYT"; font-size: 24px; font-weight: 700; color: #E7EAF0; }
+        Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; }
 
-        LineEdit { text <=> url; placeholder-text: "https://www.youtube.com/watch?v=…"; enabled: !root.running; }
-        LineEdit { text <=> output-dir; placeholder-text: "Downloads folder (optional)"; enabled: !root.running; }
-
-        HorizontalLayout { spacing: 10px;
-            ComboBox { model: ["MP3", "FLAC"]; current-index <=> root.format-index; enabled: !root.running; }
-            ComboBox { model: ["ID3v2.3", "ID3v2.4"]; current-index <=> root.id3-index; enabled: !root.running; }
-            CheckBox { text: "Playlist"; checked <=> root.playlist; enabled: !root.running; }
+        LineEdit {
+            text <=> url;
+            placeholder-text: "Paste YouTube video or playlist link here…";
+            enabled: !root.running && !root.playlist-prompt;
+            accepted => { root.start-download(); }
+            edited(text) => { root.url-edited(text); }
         }
 
-        HorizontalLayout { spacing: 10px;
-            CheckBox { text: "Review metadata"; checked <=> root.review; enabled: !root.running; }
-            CheckBox { text: "No metadata"; checked <=> root.no-metadata; enabled: !root.running; }
-            CheckBox { text: "Skip existing"; checked <=> root.skip-existing; enabled: !root.running; }
-            CheckBox { text: "Resume"; checked <=> root.resume; enabled: !root.running; }
+        if root.playlist-prompt: Rectangle {
+            background: #1B2030;
+            border-radius: 8px;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                Text {
+                    text: "Playlist detected. Download the current track or the whole playlist?";
+                    color: #E7EAF0;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    Button { text: "Current track"; clicked => { root.playlist-choice(0); } }
+                    Button { text: "Whole playlist"; clicked => { root.playlist-choice(1); } }
+                    Button { text: "Cancel"; clicked => { root.playlist-choice(2); } }
+                }
+            }
         }
 
-        HorizontalLayout { spacing: 10px;
-            Text { text: "Parallel jobs:"; color: #E7EAF0; vertical-alignment: center; }
-            ComboBox { model: ["1", "2", "3", "4"]; current-index <=> root.jobs-index; enabled: !root.running; }
+        HorizontalLayout {
+            spacing: 10px;
+            alignment: start;
+            if root.running: Button {
+                text: "Cancel";
+                clicked => { root.cancel(); }
+            }
         }
 
-        HorizontalLayout { spacing: 10px;
-            Button { text: "Download"; enabled: !root.running; clicked => { root.start-download(); } }
-            Button { text: "Cancel"; enabled: root.running; clicked => { root.cancel(); } }
+        ProgressIndicator {
+            indeterminate: root.running && root.progress <= 0;
+            progress: root.progress / 100;
         }
-
-        ProgressIndicator { progress: root.progress / 100; }
 
         ScrollView { vertical-stretch: 1;
             Text { text: root.status; color: #AAB1C3; wrap: word-wrap; }

@@ -1,6 +1,7 @@
 use crate::model::{Provider, TrackMeta};
 use anyhow::Result;
 use serde_json::Value;
+#[cfg(feature = "shazam")]
 use std::collections::BTreeMap;
 
 pub async fn recognize_stereo_44k(stereo_44k: &[f32]) -> Result<Vec<TrackMeta>> {
@@ -9,12 +10,19 @@ pub async fn recognize_stereo_44k(stereo_44k: &[f32]) -> Result<Vec<TrackMeta>> 
 
 #[cfg(feature = "shazam")]
 pub async fn recognize_stereo_44k_detailed(stereo_44k: &[f32]) -> Result<Vec<TrackMeta>> {
+    const WINDOW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+    const TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
     let windows = crate::audio::shazam_windows_16k(stereo_44k);
     let mut all = Vec::new();
     let mut votes: BTreeMap<String, u32> = BTreeMap::new();
+    let deadline = std::time::Instant::now() + TOTAL_TIMEOUT;
 
     for window in windows {
-        match recognize_16k_window(window).await {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match recognize_16k_window(window, remaining.min(WINDOW_TIMEOUT)).await {
             Ok(items) => {
                 for mut m in items {
                     let key = format!(
@@ -56,7 +64,10 @@ pub async fn recognize_stereo_44k_detailed(stereo_44k: &[f32]) -> Result<Vec<Tra
 }
 
 #[cfg(feature = "shazam")]
-async fn recognize_16k_window(samples_16k_mono: Vec<f32>) -> Result<Vec<TrackMeta>> {
+async fn recognize_16k_window(
+    samples_16k_mono: Vec<f32>,
+    limit: std::time::Duration,
+) -> Result<Vec<TrackMeta>> {
     let (tx, rx) = tokio::sync::oneshot::channel::<std::result::Result<Value, String>>();
     std::thread::Builder::new()
         .name("dlyt-shazam".into())
@@ -64,12 +75,24 @@ async fn recognize_16k_window(samples_16k_mono: Vec<f32>) -> Result<Vec<TrackMet
         .spawn(move || {
             let pcm_i16 = crate::audio::f32_to_i16(&samples_16k_mono);
             let signature = songrec::SignatureGenerator::make_signature_from_buffer(&pcm_i16);
+            // Retry budget 5 disables songrec's internal rate-limit sleeps; a
+            // bounded caller timeout is preferable to blocking metadata for
+            // minutes after a 429.
             let result =
-                songrec::recognize_song_from_signature(&signature, 0).map_err(|e| e.to_string());
+                songrec::recognize_song_from_signature(&signature, 5).map_err(|e| e.to_string());
             let _ = tx.send(result);
         })
         .map_err(|e| anyhow::Error::msg(format!("Shazam worker spawn: {e}")))?;
-    let payload = rx.await?.map_err(anyhow::Error::msg)?;
+    let payload = match tokio::time::timeout(limit, rx).await {
+        Ok(Ok(Ok(payload))) => payload,
+        Ok(Ok(Err(err))) => return Err(anyhow::Error::msg(err)),
+        Ok(Err(err)) => return Err(anyhow::Error::msg(err.to_string())),
+        Err(_) => {
+            return Err(anyhow::Error::msg(
+                "Shazam recognition timed out; continuing without it",
+            ));
+        }
+    };
     Ok(metas_from_shazam_payload(&payload))
 }
 

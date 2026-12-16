@@ -1,12 +1,8 @@
 # DLYT
 
-**DLYT** is a lightweight native-Rust YouTube/music downloader, converter, metadata matcher, and tagger. It builds a single `dlyt` binary; no Python, FFmpeg, FFprobe, yt-dlp, Deno, WebView, or other external runtime tools are required.
+DLYT is a lightweight native-Rust YouTube/music downloader, converter, metadata matcher, and tagger. It ships as a single `dlyt` binary: no Python, FFmpeg, FFprobe, yt-dlp, Deno, WARP, or other external runtime tools are required by the default build.
 
-> Only download publicly accessible or explicitly authorized content. DLYT does not bypass login, age restrictions, access controls, DRM, copyright protection, or other restrictions.
-
-## Status
-
-This repository contains a native Rust rewrite scaffold and working core pipeline. Native YouTube audio retrieval, ordered public fallbacks, MP3/FLAC rendering, ID3v2.3/ID3v2.4, FLAC/Vorbis tagging, Shazam + tiered providers, matching/merge, review, conservative learning, playlist checkpointing, and checksummed updating are implemented. Real provider/network/platform verification remains required; see `NOTICE` for provenance.
+> Only download publicly accessible content or content you are authorized to download. DLYT does not bypass login, age restrictions, access controls, DRM, or copyright protection.
 
 ## Build
 
@@ -14,129 +10,206 @@ This repository contains a native Rust rewrite scaffold and working core pipelin
 cargo build --release
 ```
 
-Default features include Slint GUI, Shazam, native YouTube, MP3 (LAME), FLAC, YouTube Music, and updater. No runtime downloads are performed.
+The binary is `target/release/dlyt` (`dlyt.exe` on Windows).
 
-Linux builds need the usual Slint/winit native development libraries for your distribution (for example X11/Wayland, xkbcommon, fonts, and GL/Vulkan according to renderer/backend selection); no FFmpeg is needed. MP3 uses statically/bundled LAME where supported; FLAC is pure Rust. A C compiler is required by `mp3lame-sys` when the MP3 feature is enabled. See Slint’s current Linux requirements for your pinned version.
+Default features are `gui`, `shazam`, `youtube`, `mp3`, `flac`, `updater`, and `youtube-music`. Linux GUI and test builds need the usual Slint/winit development libraries (for example `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev`, `libxcb*-dev`, `libfontconfig1-dev`, `libfreetype-dev`, `libssl-dev`, and `libclang-dev`). Enabling `mp3` requires a C compiler for `mp3lame-sys`.
 
-Feature builds:
+Builds without the GUI:
 
 ```sh
 cargo build --release --no-default-features --features mp3,flac,youtube,shazam
-cargo check --no-default-features
+cargo check --all-targets --no-default-features
 ```
 
-## CLI
+Run `dlyt doctor` to print the compiled features, data directory, component status, and source ladder.
 
-```text
-dlyt download URL [--format mp3|flac] [--output DIR] [--playlist|--single]
-      [--jobs 1..4] [--id3-version id3v23|id3v24]
-      [--review] [--no-metadata] [--skip-existing] [--resume] [--retry-failed]
-      [--checkpoint FILE]
-dlyt convert INPUT [--format mp3|flac] [--output DIR] [--no-metadata]
-dlyt metadata URL
-dlyt tag FILE [--title ...] [--artist ...] [--album ...] [--artwork COVER.jpg] ...
-dlyt learning list|show|reset|export
-dlyt update [--check]
-dlyt gui
+## Quick start
+
+```sh
 dlyt doctor
+dlyt download "https://www.youtube.com/watch?v=VIDEO_ID"
+dlyt gui
 ```
 
-### Single videos, shorts, playlists
+Running `dlyt` with no arguments launches the GUI when the `gui` feature is compiled.
 
-YouTube watch, `youtu.be`, shorts, and playlist links are recognized. A playlist link asks for explicit `--playlist` or `--single`; `--single` removes playlist-oriented query parameters. `--playlist` processes entries in stable source order with bounded parallelism, per-track results/errors, cancellation, `.dlyt-checkpoint.json`, `--resume`, `--retry-failed`, `--skip-existing`, stable `NN` prefixes, unique output names, and real album/track numbering when known (playlist order is fallback only).
+## Common tasks
 
-Playlist output goes to `Downloads/<Playlist>` by default, or `<output>/<Playlist>`. One output directory can be shared safely; output reservations and atomic finalization prevent accidental overwrites. Partial/failed tracks do not erase completed tracks.
+### Download a video or short
 
-## Metadata
+```sh
+dlyt download "https://www.youtube.com/watch?v=VIDEO_ID"
+dlyt download "https://www.youtube.com/shorts/SHORT_ID" --format flac --output ./Music
+dlyt download "https://youtu.be/VIDEO_ID" --no-metadata
+dlyt download "https://www.youtube.com/watch?v=VIDEO_ID" --review
+```
 
-Every track first submits audio to **Shazam**. Provider fallback order is:
+Useful download flags:
 
-1. Shazam
+| Flag | Effect |
+|---|---|
+| `-f, --format mp3\|flac` | Output format (default `mp3`). |
+| `-o, --output DIR` | Output directory (default `Downloads`, or `DLYT_DOWNLOADS`). |
+| `--id3-version id3v23\|id3v24` | MP3 ID3 tag version (default `id3v23`). FLAC uses Vorbis comments. |
+| `--no-metadata` | Skip Shazam/provider lookup and use the parsed YouTube title/channel. |
+| `--skip-existing` | Skip a track when its target output file already exists. |
+| `--checkpoint FILE` | Use a custom playlist checkpoint path. |
+| `--cookies FILE` / `--proxy URL` | Optional cookie file / HTTP(S) or SOCKS proxy. |
+| `--ytdlp` | Allow an installed external yt-dlp as a fallback engine. |
+| `--allow-catalog` | Allow the opt-in music-catalog substitute recording as a last resort. |
+| `--download-budget SECS` | Total download time budget per track (default `90`). |
+
+### Playlists
+
+A playlist link asks whether to download the whole playlist or only the current track when the link contains both video and list parameters. Choose explicitly in scripts with `--playlist` or `--single`.
+
+```sh
+dlyt download "https://www.youtube.com/playlist?list=PLAYLIST_ID" --playlist --jobs 4
+dlyt download "https://www.youtube.com/watch?v=VIDEO_ID&list=PLAYLIST_ID" --single
+dlyt download "https://www.youtube.com/playlist?list=PLAYLIST_ID" --playlist --resume
+dlyt download "https://www.youtube.com/playlist?list=PLAYLIST_ID" --playlist --retry-failed
+```
+
+Playlist behavior:
+
+- Up to 4 tracks run concurrently (`--jobs 1..4`, default `1`); results keep stable playlist order.
+- Output goes to `Downloads/<Playlist>/` or `<output>/<Playlist>/`.
+- Completed tracks are recorded in `.dlyt-checkpoint.json` in that folder, or in `--checkpoint FILE`.
+- `--resume` reloads the checkpoint and skips completed tracks whose output file still exists, plus skipped tracks.
+- `--retry-failed` keeps completed/skipped entries and retries failed or pending ones.
+- Failed tracks do not delete completed outputs. Temporary work directories are cleaned up.
+
+### Metadata preview
+
+```sh
+dlyt download "https://www.youtube.com/watch?v=VIDEO_ID" --help
+dlyt metadata "https://www.youtube.com/watch?v=VIDEO_ID"
+```
+
+`dlyt metadata URL` downloads/decodes the audio, prints diagnostics and ranked candidates, and does not render an output file.
+
+### Convert a local file
+
+```sh
+dlyt convert song.wav --format mp3 --output ./out
+dlyt convert existing.flac --format mp3 --id3-version id3v24
+dlyt convert song.wav --no-metadata
+```
+
+`convert` decodes the input, optionally runs the metadata pipeline (Shazam first), encodes the selected format, and writes tags. The default output directory is the input file's directory.
+
+### Edit tags
+
+```sh
+dlyt tag track.mp3 --title "Title" --artist "Artist" --album "Album"
+dlyt tag track.flac --genre "Rock" --track-total 12 --artwork cover.jpg
+```
+
+Only supplied fields change; existing supported tags are read first. MP3 supports ID3v2.3/ID3v2.4, and FLAC supports Vorbis comments plus embedded front-cover artwork.
+
+### Learning data
+
+```sh
+dlyt learning list
+dlyt learning show
+dlyt learning export
+dlyt learning reset
+```
+
+Confirmed corrections from review are stored in `DLYT_DATA_DIR/learning.json` (default `~/.dlyt/learning.json`). Learning is bounded, scoped to matching context, and adjustable confidence is limited so it cannot invent evidence or override blocking conflicts.
+
+### Updates
+
+```sh
+dlyt update --check
+dlyt update
+dlyt update --repo-owner OWNER --repo-name REPO
+```
+
+`dlyt update` refreshes optional component caches, then checks stable `vX.Y.Z` GitHub releases. Installation downloads the matching raw platform binary and `SHA256SUMS`, requires exactly one valid matching SHA-256 entry, verifies it, and atomically replaces/restarts the executable. `--check` only reports status. Offline checks are nonfatal; read-only or package-manager-managed installations are left untouched.
+
+## Metadata behavior
+
+Every track with metadata enabled submits audio to **Shazam first**. Secondary providers run only when Shazam is unavailable/errors or its result is not yet a confident match, and they query the parsed YouTube title/artist (the YouTube title is the final fallback source):
+
+1. Shazam (audio recognition)
 2. iTunes / Apple
 3. MusicBrainz
 4. Deezer
 5. YouTube Music
 6. JioSaavn
 
-Additional providers can implement `providers::MetadataProvider`. A provider is queried only when Shazam/provider results have no match or current match confidence `< 0.80`. Querying stops at `>= 0.80`, exact hard identity, two independent matching sources, duplicate work, or providers exhausted. Candidate retrieval, normalization, version/contradiction checks, match margin, source hints, field matching, provider reliability, corroboration, conflicts, incomplete candidates, per-field provenance, artwork, lyrics, IDs, and extra supported fields are preserved.
+A match auto-fills when confidence is at least `0.80` with no blocking conflicts. Querying stops early on a confident match, hard identity match, or two independent agreeing sources. Duplicate work may reuse prior metadata for identical tracks, but Shazam is still submitted first and cached metadata is only reused when it agrees with the fresh Shazam result.
 
-### Confidence tiers
+DLYT never invents unknown fields. Conflicting version/identity evidence blocks or lowers confidence; explicit user edits in review take precedence. Artwork and lyrics lookups for a selected candidate run concurrently and are nonfatal. Shazam or provider failures are reported in diagnostics without stopping title-based fallback.
 
-| Tier | Confidence / evidence |
+Review mode (`--review`, or the GUI when confirmation is needed) shows ranked candidates, scores, provenance, conflicts, and editable fields. Confirmed corrections feed the local learning store; automatic unreviewed matches are not treated as confirmations.
+
+## Outputs and checkpoints
+
+- Filenames use `Artist - Title` with invalid characters sanitized; collisions get `(2)`, `(3)`, and so on.
+- Playlist tracks add a zero-padded index prefix such as `01 Artist - Title`, using at least two digits or the width of the playlist total.
+- MP3 output is stereo 44.1 kHz LAME MP3 with ID3v2.3 or ID3v2.4 tags.
+- FLAC output is stereo 44.1 kHz 16-bit FLAC with Vorbis comments and embedded artwork.
+- Source URLs, provider IDs, extra supported fields, artwork, and lyrics are preserved where provided.
+- Rendering writes to a temporary file in the output directory and atomically renames it into place, so a failed tag/encode step does not leave a falsely completed output.
+- Checkpoint saves use unique temporary files and atomic rename; the playlist serializes writes so concurrent tracks do not corrupt `.dlyt-checkpoint.json`.
+
+## Configuration
+
+Environment variables are optional:
+
+| Variable | Effect |
 |---|---|
-| No match | no usable result |
-| Weak | fuzzy/source-only or contradictory partial result |
-| Partial | title/artist or core match needing corroboration |
-| Confident | match score `>= 0.80`, no blocking conflict |
-| Verified | hard ID or independent agreement, usually `>= 0.95` |
+| `DLYT_DATA_DIR` | Data directory for `learning.json` and component caches (default `~/.dlyt`). |
+| `DLYT_DOWNLOADS` | Default download directory (default `~/Downloads`). |
+| `DLYT_COOKIES` | Default cookie file path. |
+| `DLYT_PROXY` | Default proxy URL. |
+| `DLYT_DOWNLOAD_BUDGET_SECS` | Default per-track acquisition budget in seconds. |
+| `DLYT_YTDLP` | Enable the optional external yt-dlp fallback (non-empty value other than `0/false/no/off`). |
+| `DLYT_YTDLP_PATH` | Explicit path to the optional yt-dlp executable. |
+| `DLYT_ALLOW_CATALOG` | `1/true/yes/on` allows the opt-in music-catalog substitute as a last resort. |
+| `DLYT_CATALOG_ALLOW_REVIEW` | `1/true/yes/on` allows catalog matches that require review. |
+| `DLYT_DISABLE_UPDATER` | If set, update checks report disabled and do not contact GitHub. |
+| `DLYT_PACKAGE_MANAGED` | If set, update installation is refused for package-managed installs. |
+| `DLYT_REPO_OWNER`, `DLYT_REPO_NAME` | GitHub release repository override (default `danielytuk/dlyt`). |
+| `DLYT_DISABLE_COMPONENT_UPDATES` | `1/true/yes/on` disables automatic component-cache refreshes. |
+| `DLYT_PLAYERS_URL` | Custom URL for player-profile override JSON. |
+| `DLYT_TUBEHAUS_URL`, `DLYT_INVIDIOUS_URL`, `DLYT_SELFHOSTED_URL` | Configured Invidious-compatible endpoint fallback. |
+| `DLYT_METING_URL`, `MUSIC_PARSER_URLS` | Comma/semicolon-separated catalog endpoint lists. |
+| `MONOCHROME_SESSION`, `MONOCHROME_QUALITY` | Optional Monochrome catalog session (`lossless`, `high`, or `low`). |
 
-Confidence `0.80` currently controls **querying + auto-fill**, not per-field 0.80 requirements. The implemented weights are a conservative heuristic starting point; calibration against confirmed/rejected real-world matches remains required. Unknown fields remain empty; DLYT never invents missing titles, artists, albums, releases, lyrics, artwork, composer, label, copyright, BPM, key, remixer, ISRC, track/disc data, source/provider IDs, or extra fields. Conflicting optional fields can remain unset/reviewed while confident core fields proceed. Blocking core contradictions cap confidence. Current explicit user edits take precedence.
+Component auto-refresh is best-effort and bounded; failures keep the embedded/cached fallbacks and never block a download.
 
-### Editable hybrid review
+## Troubleshooting
 
-`--review` prints original/parsed source hints, ranked complete + incomplete candidates, per-field values, score breakdowns, evidence tier, provenance/conflicts, artwork availability, provider/source choice, and match margin. Choose a candidate, source-hint incomplete candidate, reject, skip, or cancel; edit title, artist, album artist, album, release date/year, genre, track/disc numbers + totals, composer, label, copyright, BPM, key, remixer, ISRC, lyrics, source, extra comment, and supported source/provider fields. Confirmed corrections are learned locally; unreviewed automatic output is not treated as confirmation.
+- **"Playlist link detected" in scripts:** pass `--playlist` or `--single` explicitly.
+- **A playlist track failed:** inspect `.dlyt-checkpoint.json`, fix the cause (for example cookies/proxy/network), then rerun with `--resume` or `--retry-failed`.
+- **Shazam times out or errors:** it is nonfatal; secondary providers still run and diagnostics show the error. Use `--review` if the result needs correction.
+- **Wrong metadata:** run with `--review`, choose/edit the right candidate, and confirm. Inspect learned state with `dlyt learning show`; reset with `dlyt learning reset`.
+- **Linux build or GUI errors:** install the Slint/winit development packages listed under Build, or build without the GUI feature set.
+- **Update refused:** package-manager/read-only installs and checksum mismatches fail safely without changing the current binary. Use the matching package manager or reinstall from the release assets.
+- **Optional yt-dlp:** it is never required. Only use `--ytdlp` / `DLYT_YTDLP` when you have installed it and want it as a fallback.
 
-The Slint GUI provides download, FLAC/MP3, ID3v2.3/ID3v2.4, playlist, review request, output, skip-existing, resume, no-metadata, cancellation, progress, diagnostics, and jobs controls where exposed; detailed field editing is currently complete in CLI review.
-
-### Conservative adaptive learning
-
-Learning is local, scoped, bounded, inspectable, and resettable. Confirmed corrections can adjust provider/field reliability, match margin, artist alias/spelling, album/title cleanup, artist/album/provider preferences, and scoped confirmed values. Learned adjustment is bounded (`±0.05`) and cannot create evidence, erase blocking conflicts, force `0.80`, or override explicit user input. Scope keys include artist, album, source type, provider, field, original/corrected value, and confirmation count.
+## Development
 
 ```sh
-dlyt learning list
-dlyt learning export
-dlyt learning reset
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+cargo check --all-targets --no-default-features
+cargo check --all-targets --no-default-features --features mp3,flac,youtube,shazam
+cargo check --all-targets --no-default-features --features gui
 ```
 
-Storage: `$DLYT_DATA_DIR/learning.json`, or `~/.dlyt/learning.json`. No secrets are stored.
+Live network tests are ignored by default:
 
-## Output tagging
-
-### MP3
-
-- Stereo 44.1 kHz 128 kbps LAME MP3
-- ID3v2.3 or ID3v2.4 (`id3` / `id3v24` CLI values are `id3v23` / `id3v24`; GUI offers ID3v2.3 / ID3v2.4)
-- Core `TIT2`, `TPE1`, `TPE2`, `TALB`, `TRCK`, `TPOS`, `TCON`, `TYER`/`TDRC`, `TDRC`, `TSRC`, `COMM`, `APIC`, `TXXX`, `USLT`
-- Composer, label, copyright, BPM/key, remixer, ISRC, source/source URL, sort fields, provider IDs, extra supported fields, release date, totals
-- APIC embedded artwork (JPEG/PNG/WebP/GIF when supported); no image recompression is claimed
-- `SOURCE`, `SOURCEURL`, `COMMENT_SOURCE` + `SOURCEURL`, actual comment separate from source URL
-- Source URL preserved in `COMM` `Source` and `SOURCEURL`; `TXXX` `SOURCE`, `SOURCEURL`, `ISRC`, `TSRC`, `ARTISTS`, `ALBUMARTIST`, `RELEASEDATE`, `LABEL`, `COMPOSER`, `REMIXER`, `KEY`, `BPM`, provider IDs, extras
-
-### FLAC
-
-- Lossless 44.1 kHz stereo 16-bit FLAC encoding (native resampling; source-rate lossless preservation is not claimed)
-- Vorbis `TITLE`, `ARTIST`, `ALBUMARTIST`, `ALBUM`, `DATE`, `RELEASEDATE`, `GENRE`, `TRACKNUMBER`, `TRACKTOTAL`, `TOTALTRACKS`, `DISCNUMBER`, `DISCTOTAL`, `TOTALDISCS`, `COMPOSER`, `LABEL`, `ORGANIZATION`, `COPYRIGHT`, `ISRC`, `BPM`, `KEY`, `REMIXER`, `LYRICS`, `SOURCE`, `SOURCEURL`, `COMMENT`, sort fields, provider IDs, extras
-- Front-cover picture blocks; source artwork bytes embedded where retrievable; artwork failure is nonfatal
-- ID3 version flags affect MP3 only; FLAC uses Vorbis comments + Picture
-
-Output naming: `Artist - Title`, `NN Artist - Title`, sanitized invalid characters, case-preserving unique names, `name (2)`, `name (3)`, etc. Playlist `NN` width is at least 2 or `digits(total)`. Source `Artist - Title`, `Artist - Title - Remix`, etc. version details remain in title. Final rendering uses a temporary file + atomic rename; tag failures don’t leave a falsely completed output.
-
-## Updater
-
-`dlyt update` checks `https://github.com/danielytuk/dlyt`, stable `vX.Y.Z`, semver ordering, raw per-platform binaries, `SHA256SUMS`, exactly one checksum per asset, SHA-256 verification, atomic `self_replace`, restart, temporary cleanup, offline nonfatal checks, read-only/package-manager installs, explicit disable (`DLYT_DISABLE_UPDATER`, `DLYT_PACKAGE_MANAGED`), and leaves current version intact on failure. `dlyt update --check` checks only.
-
-Assets:
-
-```text
-dlyt-x86_64-pc-windows-msvc.exe
-dlyt-aarch64-pc-windows-msvc.exe
-dlyt-x86_64-unknown-linux-gnu
-dlyt-aarch64-unknown-linux-gnu
+```sh
+cargo test --test live -- --ignored --nocapture
 ```
 
-## Single instance
+CI runs formatting, Clippy with warnings denied, tests, and the feature matrix on push and pull requests. Releases are built from `vX.Y.Z` tags with verification of `SHA256SUMS`.
 
-GUI builds can use `single-instance`; application scope uses DLYT data directory + locking. CLI `dlyt` remains usable concurrently. (Packaging may add a platform mutex named `DLYT_SINGLE_INSTANCE`.)
+## Legal and licensing
 
-## Known limitations in this build
-
-- Decoded stereo PCM is currently held in memory before rendering; no full WAV/temporary PCM file is written, but fully streaming bounded-memory encoding is not claimed.
-- YouTube native retrieval, Piped, Invidious, Shazam, all external providers, artwork, and live updates require successful network/provider tests; blocked/rate-limited sources report diagnostics instead of bypassing restrictions.
-- Shazam uses native SongRec signatures; byte-for-byte cross-implementation parity and real-world match calibration are not claimed without fixtures.
-- Scoring weights are conservative heuristics; confidence `0.80` is a query/auto-fill policy, not a measured probability without calibration.
-- Full GUI launch, atomic updater replacement/restart, all target OS/architecture builds, and actual `vX.Y.Z` GitHub release publication require environment verification.
-- Original `main.py` is retained temporarily for migration reference; `icon.ico` is retained for packaging.
-
-## Legal / licensing
-
-GPL-3.0-or-later. See `LICENSE`. `NOTICE` lists attribution. No copyrighted/protected/DRM content can be downloaded; no access-control or DRM bypass.
+DLYT is licensed under GPL-3.0-or-later. See `LICENSE` for the full license and `NOTICE` for attribution and third-party component notes. Provider metadata and artwork remain subject to their respective owners' terms and rights.

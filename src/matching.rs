@@ -2,7 +2,46 @@ use crate::model::{Provider, TrackMeta};
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use unicode_normalization::UnicodeNormalization;
+
+static RE_FILENAME_INVALID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"[<>:"/\\|?*]+"#).unwrap());
+static RE_WHITESPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+static RE_PUNCTUATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\(\)\[\]\{\}\-–—_:;,.!/?\\|]+").unwrap());
+static RE_FEAT_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*\(?(feat\.|featuring|ft\.)\s+.+?\)?\s*$").unwrap());
+static RE_FEAT_SPLIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*(feat\.|featuring|ft\.)\s+").unwrap());
+static RE_BRACKET_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*[\(\[]([^\)\]]+)[\)\]]").unwrap());
+static RE_TITLE_VERSION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\s*[-–—]\s*((remix|remaster(?:ed)?|live|acoustic|demo|edit|version|mix|cover|instrumental|karaoke|extended|radio).*)$").unwrap()
+});
+static VERSION_WORD_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    VERSION_WORDS
+        .iter()
+        .map(|word| Regex::new(&format!(r"\b{}\b", regex::escape(word))).unwrap())
+        .collect()
+});
+static RE_SOFT_PARENS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\s*[\(\[].*?[\)\]]\s*").unwrap());
+static RE_ALBUM_SUFFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s*[-–—]\s*(single|ep|album)\s*$").unwrap());
+static RE_TITLE_SPLITTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s[-–—]\s").unwrap());
+static RE_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z0-9']+").unwrap());
+static SORTED_MARKETING_WORDS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+    let mut sorted = MARKETING_BAD_WORDS.to_vec();
+    sorted.sort_by_key(|x| std::cmp::Reverse(x.len()));
+    sorted
+});
+static MARKETING_BAD_TOKENS: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
+    MARKETING_BAD_WORDS
+        .iter()
+        .flat_map(|p| p.split_whitespace().map(|x| x.to_lowercase()))
+        .collect()
+});
 
 const MARKETING_BAD_WORDS: &[&str] = &[
     "official",
@@ -56,11 +95,9 @@ pub fn sanitize_filename(name: &str) -> String {
 }
 
 pub fn sanitize_filename_len(name: &str, max_len: usize) -> String {
-    let invalid = Regex::new(r#"[<>:"/\\|?*]+"#).unwrap();
-    let ws = Regex::new(r"\s+").unwrap();
     let mut s = name.trim().to_string();
-    s = invalid.replace_all(&s, "_").to_string();
-    s = ws
+    s = RE_FILENAME_INVALID.replace_all(&s, "_").to_string();
+    s = RE_WHITESPACE
         .replace_all(&s, " ")
         .trim()
         .trim_matches(|c| c == '.' || c == ' ')
@@ -114,10 +151,8 @@ pub fn normalize_text(s: &str) -> String {
         .filter(|c| !is_combining_mark(*c))
         .collect();
     let lowered = stripped.to_lowercase();
-    let punctuation = Regex::new(r"[\(\)\[\]\{\}\-–—_:;,.!/?\\|]+").unwrap();
-    let ws = Regex::new(r"\s+").unwrap();
-    let a = punctuation.replace_all(&lowered, " ").to_string();
-    ws.replace_all(a.trim(), " ").to_string()
+    let a = RE_PUNCTUATION.replace_all(&lowered, " ").to_string();
+    RE_WHITESPACE.replace_all(a.trim(), " ").to_string()
 }
 
 fn is_combining_mark(c: char) -> bool {
@@ -132,14 +167,12 @@ pub fn compact_isrc(s: &str) -> String {
 }
 
 pub fn token_jaccard(a: &str, b: &str) -> f32 {
-    let ta: BTreeSet<_> = normalize_text(a)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
-    let tb: BTreeSet<_> = normalize_text(b)
-        .split_whitespace()
-        .map(str::to_string)
-        .collect();
+    token_jaccard_normalized(&normalize_text(a), &normalize_text(b))
+}
+
+fn token_jaccard_normalized(an: &str, bn: &str) -> f32 {
+    let ta: BTreeSet<&str> = an.split_whitespace().collect();
+    let tb: BTreeSet<&str> = bn.split_whitespace().collect();
     if ta.is_empty() && tb.is_empty() {
         return 1.0;
     }
@@ -160,7 +193,7 @@ pub fn text_similarity(a: &str, b: &str) -> f32 {
     if an == bn {
         return 1.0;
     }
-    let jaccard = token_jaccard(a, b);
+    let jaccard = token_jaccard_normalized(&an, &bn);
     let lev = strsim::normalized_levenshtein(&an, &bn) as f32;
     let jaro = strsim::jaro_winkler(&an, &bn) as f32;
     // Conservative: require some lexical overlap or close full-string matching.
@@ -199,20 +232,22 @@ pub fn artist_similarity(a: &str, b: &str) -> f32 {
 
 pub fn normalize_artist(s: &str) -> String {
     let s = s.replace(" - Topic", "").replace(" – Topic", "");
-    let s = Regex::new(r"(?i)\s*\(?(feat\.|featuring|ft\.)\s+.+?\)?\s*$")
-        .unwrap()
-        .replace(&s, "")
-        .to_string();
+    let s = RE_FEAT_TAIL.replace(&s, "").to_string();
     let s = s.replace(" &amp; ", " & ");
-    let parts = Regex::new(r"(?i)\s*(feat\.|featuring|ft\.)\s+").unwrap();
-    parts.split(&s).next().unwrap_or(&s).trim().to_string()
+
+    RE_FEAT_SPLIT
+        .split(&s)
+        .next()
+        .unwrap_or(&s)
+        .trim()
+        .to_string()
 }
 
 pub fn split_title_version(title: &str) -> (String, Vec<String>) {
     let versions = version_tags(title);
     let mut base = title.to_string();
     // Remove explicit bracketed version suffixes only; version words in the base title are retained.
-    let bracket = Regex::new(r"(?i)\s*[\(\[]([^\)\]]+)[\)\]]").unwrap();
+    let bracket = &*RE_BRACKET_VERSION;
     for cap in bracket
         .captures_iter(title)
         .map(|c| c[1].to_string())
@@ -225,7 +260,7 @@ pub fn split_title_version(title: &str) -> (String, Vec<String>) {
                 .replace(&format!("[{cap}]"), "");
         }
     }
-    let suffix = Regex::new(r"(?i)\s*[-–—]\s*((remix|remaster(?:ed)?|live|acoustic|demo|edit|version|mix|cover|instrumental|karaoke|extended|radio).*)$").unwrap();
+    let suffix = &*RE_TITLE_VERSION_SUFFIX;
     if suffix.is_match(&base) {
         base = suffix.replace(&base, "").trim().to_string();
     }
@@ -235,8 +270,7 @@ pub fn split_title_version(title: &str) -> (String, Vec<String>) {
 pub fn version_tags(text: &str) -> Vec<String> {
     let n = normalize_text(text);
     let mut out = BTreeSet::new();
-    for word in VERSION_WORDS {
-        let re = Regex::new(&format!(r"\b{}\b", regex::escape(word))).unwrap();
+    for (word, re) in VERSION_WORDS.iter().zip(VERSION_WORD_RES.iter()) {
         if re.is_match(&n) {
             out.insert((*word).to_string());
         }
@@ -300,11 +334,7 @@ pub fn has_blocking_version_conflict(a: &str, b: &str) -> bool {
 }
 
 pub fn drop_feat_tail(s: &str) -> String {
-    Regex::new(r"(?i)\s*\(?(feat\.|featuring|ft\.)\s+.+?\)?\s*$")
-        .unwrap()
-        .replace(s, "")
-        .trim()
-        .to_string()
+    RE_FEAT_TAIL.replace(s, "").trim().to_string()
 }
 
 pub fn strip_parens_soft(s: &str) -> String {
@@ -315,11 +345,7 @@ pub fn strip_parens_soft(s: &str) -> String {
     if KEEP_IF_REMIX_WORDS.iter().any(|w| lowered.contains(w)) {
         return s.to_string();
     }
-    Regex::new(r"\s*[\(\[].*?[\)\]]\s*")
-        .unwrap()
-        .replace(s, " ")
-        .trim()
-        .to_string()
+    RE_SOFT_PARENS.replace(s, " ").trim().to_string()
 }
 
 pub fn itunes_search_variants(artist: &str, title: &str) -> Vec<String> {
@@ -355,8 +381,7 @@ pub fn itunes_search_variants(artist: &str, title: &str) -> Vec<String> {
 }
 
 pub fn clean_album_name(name: &str) -> String {
-    let re = Regex::new(r"(?i)\s*[-–—]\s*(single|ep|album)\s*$").unwrap();
-    re.replace(name.trim(), "").trim().to_string()
+    RE_ALBUM_SUFFIX.replace(name.trim(), "").trim().to_string()
 }
 
 pub fn parse_youtube_title(raw_title: &str) -> (String, String) {
@@ -365,13 +390,12 @@ pub fn parse_youtube_title(raw_title: &str) -> (String, String) {
         return (String::new(), String::new());
     }
     s = strip_trailing_marketing(&s);
-    let ws = Regex::new(r"\s+").unwrap();
-    s = ws.replace_all(s.trim(), " ").to_string();
+    s = RE_WHITESPACE.replace_all(s.trim(), " ").to_string();
     if s.is_empty() {
         return (String::new(), String::new());
     }
 
-    let splitter = Regex::new(r"\s[-–—]\s").unwrap();
+    let splitter = &*RE_TITLE_SPLITTER;
     let mut artist = String::new();
     let mut title_part = s.clone();
     if let Some(m) = splitter.find(&s) {
@@ -430,12 +454,10 @@ fn strip_trailing_marketing(title: &str) -> String {
         }
     }
 
-    let mut sorted = MARKETING_BAD_WORDS.to_vec();
-    sorted.sort_by_key(|x| std::cmp::Reverse(x.len()));
     loop {
         let lowered = s.to_lowercase();
         let mut trimmed = false;
-        for phrase in &sorted {
+        for phrase in SORTED_MARKETING_WORDS.iter() {
             let pl = phrase.to_lowercase();
             if lowered.ends_with(&pl) {
                 let idx = s.len() - pl.len();
@@ -460,20 +482,15 @@ fn segment_is_marketing(seg: &str) -> bool {
     if KEEP_IF_REMIX_WORDS.iter().any(|w| seg_l.contains(w)) {
         return false;
     }
-    let token_re = Regex::new(r"[a-z0-9']+").unwrap();
-    let meaningful: Vec<String> = token_re
+    let meaningful: Vec<&str> = RE_TOKEN
         .find_iter(&seg_l)
-        .map(|m| m.as_str().to_string())
-        .filter(|t| !GENERIC_CONNECTORS.contains(&t.as_str()))
+        .map(|m| m.as_str())
+        .filter(|t| !GENERIC_CONNECTORS.contains(t))
         .collect();
     if meaningful.is_empty() {
         return false;
     }
-    let bad_tokens: BTreeSet<String> = MARKETING_BAD_WORDS
-        .iter()
-        .flat_map(|p| p.split_whitespace().map(|x| x.to_lowercase()))
-        .collect();
-    meaningful.iter().all(|t| bad_tokens.contains(t))
+    meaningful.iter().all(|t| MARKETING_BAD_TOKENS.contains(*t))
 }
 
 pub fn merge_meta(base: &TrackMeta, incoming: &TrackMeta, prefer_incoming: bool) -> TrackMeta {
@@ -648,10 +665,11 @@ pub fn meta_match(a: &TrackMeta, b: &TrackMeta) -> bool {
         return true;
     }
     for key in a.provider_ids.keys().chain(b.provider_ids.keys()) {
-        if let (Some(av), Some(bv)) = (a.provider_ids.get(key), b.provider_ids.get(key)) {
-            if !av.is_empty() && av == bv {
-                return true;
-            }
+        if let (Some(av), Some(bv)) = (a.provider_ids.get(key), b.provider_ids.get(key))
+            && !av.is_empty()
+            && av == bv
+        {
+            return true;
         }
     }
     let ts = title_similarity(&a.title, &b.title);

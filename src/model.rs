@@ -113,7 +113,7 @@ pub struct TrackMeta {
 }
 
 // Serde cannot directly derive externally tagged enums in all contexts; keep a simple wrapper.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ProviderSerde {
     Shazam,
     ITunes,
@@ -123,13 +123,8 @@ pub enum ProviderSerde {
     JioSaavn,
     YouTubeTitle,
     User,
+    #[default]
     Unknown,
-}
-
-impl Default for ProviderSerde {
-    fn default() -> Self {
-        Self::Unknown
-    }
 }
 
 impl From<ProviderSerde> for Provider {

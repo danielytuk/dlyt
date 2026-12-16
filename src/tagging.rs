@@ -84,10 +84,10 @@ pub fn write_id3_tags(path: &Path, meta: &TrackMeta, id3_version: Id3Version) ->
         } else {
             tag.set_text("TRCK", &meta.track_number);
         }
-        if !meta.track_total.is_empty() {
-            if let Ok(n) = meta.track_total.trim().parse::<u32>() {
-                tag.set_total_tracks(n);
-            }
+        if !meta.track_total.is_empty()
+            && let Ok(n) = meta.track_total.trim().parse::<u32>()
+        {
+            tag.set_total_tracks(n);
         }
     } else if !meta.track_total.is_empty() {
         tag.set_text("TRCK", format!("/{}", meta.track_total));
@@ -106,10 +106,10 @@ pub fn write_id3_tags(path: &Path, meta: &TrackMeta, id3_version: Id3Version) ->
         } else {
             tag.set_text("TPOS", &meta.disc_number);
         }
-        if !meta.disc_total.is_empty() {
-            if let Ok(n) = meta.disc_total.trim().parse::<u32>() {
-                tag.set_total_discs(n);
-            }
+        if !meta.disc_total.is_empty()
+            && let Ok(n) = meta.disc_total.trim().parse::<u32>()
+        {
+            tag.set_total_discs(n);
         }
     } else if !meta.disc_total.is_empty() {
         tag.set_text("TPOS", format!("/{}", meta.disc_total));
@@ -203,10 +203,10 @@ pub fn write_id3_tags(path: &Path, meta: &TrackMeta, id3_version: Id3Version) ->
         }
     }
 
-    if let Some(art) = &meta.artwork {
-        if !art.data.is_empty() {
-            add_artwork_id3(&mut tag, art);
-        }
+    if let Some(art) = &meta.artwork
+        && !art.data.is_empty()
+    {
+        add_artwork_id3(&mut tag, art);
     }
 
     let version = match id3_version {
@@ -390,18 +390,18 @@ pub fn write_flac_tags(path: &Path, meta: &TrackMeta) -> Result<()> {
         }
     }
 
-    if let Some(art) = &meta.artwork {
-        if !art.data.is_empty() {
-            tag.add_picture(
-                if art.mime_type.is_empty() {
-                    guess_mime(&art.data).into()
-                } else {
-                    art.mime_type.clone()
-                },
-                FlacPictureType::CoverFront,
-                art.data.clone(),
-            );
-        }
+    if let Some(art) = &meta.artwork
+        && !art.data.is_empty()
+    {
+        tag.add_picture(
+            if art.mime_type.is_empty() {
+                guess_mime(&art.data).into()
+            } else {
+                art.mime_type.clone()
+            },
+            FlacPictureType::CoverFront,
+            art.data.clone(),
+        );
     }
     tag.save().map_err(|e| anyhow!("write FLAC tags: {e}"))?;
     Ok(())

@@ -37,10 +37,9 @@ pub async fn search_songs(
             .get("jiosaavn_id")
             .cloned()
             .filter(|x| !x.is_empty())
+            && let Ok(detail) = song_details(client, &id).await
         {
-            if let Ok(detail) = song_details(client, &id).await {
-                m = crate::matching::merge_meta_scoped(&m, &detail, true, false);
-            }
+            m = crate::matching::merge_meta_scoped(&m, &detail, true, false);
         }
         out.push(m);
     }

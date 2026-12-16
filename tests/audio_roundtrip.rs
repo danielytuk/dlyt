@@ -111,6 +111,7 @@ fn generated_audio_mp3_flac_and_tags_roundtrip() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(all(feature = "mp3", feature = "flac"))]
 fn tiny_jpeg() -> Vec<u8> {
     // Container bytes for embedding test; image validity isn't required by tag writer.
     vec![

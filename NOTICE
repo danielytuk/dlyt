@@ -3,15 +3,15 @@ Copyright 2026 danielytuk and contributors
 
 Licensed under GPL-3.0-or-later. See LICENSE.
 
-This rewrite ports concepts and matching helpers from the included original `main.py`
-(YouTube title parsing, source hints, metadata merging, review candidate behavior,
-filename sanitization/uniqueness, playlist ordering, iTunes mapping, JioSaavn field
-mapping, Shazam extraction/voting, and ID3 compatibility fields). Original project
-licensing must be preserved; this NOTICE does not grant rights to external content.
+This rewrite ports concepts and matching helpers from the original Python reference
+implementation (YouTube title parsing, source hints, metadata merging, review
+candidate behavior, filename sanitization/uniqueness, playlist ordering, iTunes
+mapping, JioSaavn field mapping, Shazam extraction/voting, and ID3 compatibility
+fields). Original project licensing must be preserved; this NOTICE does not grant
+rights to external content.
 
 Native components used by Cargo include (licenses remain with their upstream projects):
 
-- rusty_ytdl — native YouTube metadata/format retrieval (MIT OR Apache-2.0)
 - SongRec (`songrec` / Marekkon5 SongRec `master`) — Shazam signature generation,
   recognition, signature format; SongRec is GPL-3.0-or-later
 - ytmusic-rs / ytmusicapi — YouTube Music API access; MIT-compatible upstream licenses

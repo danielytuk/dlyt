@@ -31,6 +31,11 @@ pub struct ProcessOptions {
     pub duplicates: Option<crate::metadata::DuplicateRegistry>,
     pub cancellation: Option<CancellationToken>,
     pub progress: Option<ProgressFn>,
+    pub cookies: Option<PathBuf>,
+    pub proxy: Option<String>,
+    pub allow_ytdlp: bool,
+    pub allow_catalog: bool,
+    pub download_budget_secs: u64,
 }
 
 impl Default for ProcessOptions {
@@ -51,6 +56,11 @@ impl Default for ProcessOptions {
             duplicates: None,
             cancellation: None,
             progress: None,
+            cookies: None,
+            proxy: None,
+            allow_ytdlp: false,
+            allow_catalog: false,
+            download_budget_secs: 90,
         }
     }
 }
@@ -73,6 +83,11 @@ impl Clone for ProcessOptions {
             duplicates: self.duplicates.clone(),
             cancellation: self.cancellation.clone(),
             progress: self.progress.clone(),
+            cookies: self.cookies.clone(),
+            proxy: self.proxy.clone(),
+            allow_ytdlp: self.allow_ytdlp,
+            allow_catalog: self.allow_catalog,
+            download_budget_secs: self.download_budget_secs,
         }
     }
 }
@@ -97,7 +112,7 @@ pub struct ProcessedTrack {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TrackResult {
-    Completed(ProcessedTrack),
+    Completed(Box<ProcessedTrack>),
     Skipped {
         reason: String,
         output_path: Option<PathBuf>,
@@ -117,7 +132,7 @@ pub struct SingleTrackReport {
 pub async fn process_single_video(url: &str, options: ProcessOptions) -> Result<ProcessedTrack> {
     let report = process_single_video_report(url, options).await?;
     match report.result {
-        TrackResult::Completed(t) => Ok(t),
+        TrackResult::Completed(t) => Ok(*t),
         TrackResult::Skipped { reason, .. } => anyhow::bail!("skipped: {reason}"),
         TrackResult::Failed { error } => anyhow::bail!("{error}"),
     }
@@ -130,10 +145,10 @@ pub async fn process_single_video_report(
     let mut diagnostics = Vec::new();
     let mut candidates = Vec::new();
     check_cancelled(&options)?;
-    std::fs::create_dir_all(&options.output_dir)?;
+    tokio::fs::create_dir_all(&options.output_dir).await?;
     let work = temp_work_dir();
     let _cleanup = TempDir(work.clone());
-    std::fs::create_dir_all(&work)?;
+    tokio::fs::create_dir_all(&work).await?;
 
     let source_url = if options.source_url.is_empty() {
         url.to_string()
@@ -141,9 +156,61 @@ pub async fn process_single_video_report(
         options.source_url.clone()
     };
     emit(&options, 8, "Fetching title + audio…");
-    let downloaded = youtube::download_audio(url, &work.join("dl"))
+    let mut download_options = youtube::DownloadOptions::from_env();
+    if options.cookies.is_some() {
+        download_options.cookies = options.cookies.clone();
+    }
+    if options.proxy.is_some() {
+        download_options.proxy = options.proxy.clone();
+    }
+    if options.allow_ytdlp {
+        download_options.allow_ytdlp = true;
+    }
+    if options.allow_catalog {
+        download_options.allow_catalog = true;
+    }
+    if options.download_budget_secs > 0 {
+        download_options.total_budget =
+            std::time::Duration::from_secs(options.download_budget_secs);
+    }
+    download_options.cancellation = options.cancellation.clone();
+    download_options.progress = options.progress.clone().map(|cb| {
+        let index = options.playlist_index.unwrap_or(1);
+        let total = options.playlist_total.unwrap_or(1);
+        Arc::new(move |message: String| {
+            let stage = 12u32;
+            let overall = if total == 0 {
+                stage
+            } else {
+                (((index.saturating_sub(1)) as f32 + stage as f32 / 100.0) / total as f32 * 100.0)
+                    .clamp(0.0, 100.0) as u32
+            };
+            cb(ProgressEvent {
+                track_index: index,
+                track_total: total,
+                stage_percent: stage,
+                message,
+                overall_percent: overall,
+            });
+        }) as youtube::ProgressCallback
+    });
+    let downloaded = youtube::download_audio_with_options(url, &work.join("dl"), &download_options)
         .await
         .context("download audio")?;
+    for attempt in &downloaded.attempts {
+        diagnostics.push(format!(
+            "download attempt {}: ok={} {}ms {}",
+            attempt.source, attempt.ok, attempt.elapsed_ms, attempt.detail
+        ));
+    }
+    if !downloaded.source.is_empty() {
+        diagnostics.push(format!("audio source: {}", downloaded.source));
+    }
+    if downloaded.substituted {
+        diagnostics.push(
+            "audio source: catalog substitute recording (not the original YouTube audio)".into(),
+        );
+    }
     check_cancelled(&options)?;
 
     let raw_title = downloaded.title.clone();
@@ -156,8 +223,13 @@ pub async fn process_single_video_report(
         source_url.clone()
     };
     emit(&options, 25, "Decoding + resampling audio…");
-    let decoded = crate::audio::decode_to_44k_stereo_detailed(&downloaded.path)
-        .context("decode downloaded audio")?;
+    let decode_path = downloaded.path.clone();
+    let decoded = tokio::task::spawn_blocking(move || {
+        crate::audio::decode_to_44k_stereo_detailed(&decode_path)
+    })
+    .await
+    .context("audio decode worker")?
+    .context("decode downloaded audio")?;
     check_cancelled(&options)?;
 
     let hints = crate::metadata::hints_from_title(
@@ -207,7 +279,14 @@ pub async fn process_single_video_report(
         if let Some(chosen) = current.clone() {
             meta = chosen;
         }
-        if options.review {
+        let needs_confirmation = !auto_filled
+            || current
+                .as_ref()
+                .map(|c| c.confidence < CONFIDENCE_THRESHOLD)
+                .unwrap_or(true);
+        let should_review =
+            options.review || (options.review_handler.is_some() && needs_confirmation);
+        if should_review {
             let reviewed = if let Some(handler) = &options.review_handler {
                 handler(candidates.clone(), hints.clone()).await?
             } else {
@@ -241,6 +320,14 @@ pub async fn process_single_video_report(
     meta.extra_fields
         .entry("source_type".into())
         .or_insert_with(|| "YouTube".into());
+    if !downloaded.source.is_empty() {
+        meta.extra_fields
+            .insert("audio_source".into(), downloaded.source.clone());
+    }
+    if downloaded.substituted {
+        meta.extra_fields
+            .insert("audio_substitute".into(), "catalog".into());
+    }
     if let Some(extra) = meta.extra_fields.get("comment").cloned() {
         let _ = extra;
     }
@@ -254,10 +341,10 @@ pub async fn process_single_video_report(
         if meta.track_number.trim().is_empty() {
             meta.track_number = index.to_string();
         }
-        if meta.track_total.trim().is_empty() {
-            if let Some(total) = options.playlist_total.filter(|x| *x > 0) {
-                meta.track_total = total.to_string();
-            }
+        if meta.track_total.trim().is_empty()
+            && let Some(total) = options.playlist_total.filter(|x| *x > 0)
+        {
+            meta.track_total = total.to_string();
         }
         meta.extra_fields
             .insert("playlist_order".into(), index.to_string());
@@ -268,9 +355,9 @@ pub async fn process_single_video_report(
     let safe = sanitize_filename(&stem);
     let extension = options.format.extension();
     let output_dir = options.output_dir.clone();
-    std::fs::create_dir_all(&output_dir)?;
+    tokio::fs::create_dir_all(&output_dir).await?;
     let desired = output_dir.join(format!("{safe}.{extension}"));
-    if options.skip_existing && desired.exists() {
+    if options.skip_existing && tokio::fs::try_exists(&desired).await.unwrap_or(false) {
         diagnostics.push("skip-existing: output exists".into());
         return Ok(SingleTrackReport {
             result: TrackResult::Skipped {
@@ -286,13 +373,13 @@ pub async fn process_single_video_report(
         .reserved_outputs
         .clone()
         .unwrap_or_else(|| Arc::new(Mutex::new(BTreeSet::new())));
-    let output_path = {
-        let r = reserved.lock().unwrap();
-        unique_path_reserve(&output_dir, &safe, extension, Some(&*r))?
-    };
-    if let Ok(mut r) = reserved.lock() {
-        r.insert(output_path.clone());
-    }
+    let output_path = reserve_output_path(
+        output_dir.clone(),
+        safe.clone(),
+        extension,
+        reserved.clone(),
+    )
+    .await?;
 
     emit(
         &options,
@@ -307,35 +394,55 @@ pub async fn process_single_video_report(
         uuid::Uuid::new_v4(),
         extension
     ));
-    let render_result = (|| -> Result<()> {
-        crate::audio::encode_audio(&decoded.samples, &tmp, options.format)?;
-        crate::tagging::write_tags(&tmp, &meta, options.format, options.id3_version)?;
-        if output_path.exists() {
-            anyhow::bail!(
-                "output appeared before atomic rename: {}",
-                output_path.display()
-            );
+    let format = options.format;
+    let id3_version = options.id3_version;
+    let render_tmp = tmp.clone();
+    let render_out = output_path.clone();
+    let joined = tokio::task::spawn_blocking(move || {
+        let result: Result<TrackMeta> = (|| {
+            crate::audio::encode_audio(&decoded.samples, &render_tmp, format)?;
+            crate::tagging::write_tags(&render_tmp, &meta, format, id3_version)?;
+            if render_out.exists() {
+                anyhow::bail!(
+                    "output appeared before atomic rename: {}",
+                    render_out.display()
+                );
+            }
+            std::fs::rename(&render_tmp, &render_out)?;
+            Ok(meta)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&render_tmp);
         }
-        std::fs::rename(&tmp, &output_path)?;
-        Ok(())
-    })();
-    if let Err(err) = render_result {
-        let _ = std::fs::remove_file(&tmp);
-        if let Ok(mut r) = reserved.lock() {
-            r.remove(&output_path);
+        result
+    })
+    .await;
+    let meta = match joined {
+        Ok(Ok(meta)) => meta,
+        Ok(Err(err)) => {
+            if let Ok(mut r) = reserved.lock() {
+                r.remove(&output_path);
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            if let Ok(mut r) = reserved.lock() {
+                r.remove(&output_path);
+            }
+            return Err(anyhow::Error::new(err).context("render worker"));
+        }
+    };
 
     emit(&options, 100, "Done.");
     Ok(SingleTrackReport {
-        result: TrackResult::Completed(ProcessedTrack {
+        result: TrackResult::Completed(Box::new(ProcessedTrack {
             output_path,
             meta,
             source_url: source_for_meta,
             playlist_index: options.playlist_index,
             auto_filled,
-        }),
+        })),
         diagnostics,
         candidates,
     })
@@ -388,18 +495,13 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
     }
     let total = playlist.entries.len();
     let output_root = options.base.output_dir.clone();
-    let playlist_folder = if output_root == downloads_dir() {
-        output_root
-    } else {
-        output_root
-    };
     let playlist_name = sanitize_filename(if playlist.title.trim().is_empty() {
         "Playlist"
     } else {
         &playlist.title
     });
-    let out_dir = playlist_folder.join(playlist_name);
-    std::fs::create_dir_all(&out_dir)?;
+    let out_dir = output_root.join(playlist_name);
+    tokio::fs::create_dir_all(&out_dir).await?;
     options.base.output_dir = out_dir.clone();
     options.base.playlist_title = playlist.title.clone();
     options.base.playlist_total = Some(total as u32);
@@ -408,7 +510,10 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
         .clone()
         .unwrap_or_else(|| out_dir.join(".dlyt-checkpoint.json"));
     let mut checkpoint = if options.resume || options.retry_failed {
-        load_checkpoint(&checkpoint_path).unwrap_or_default()
+        let path = checkpoint_path.clone();
+        tokio::task::spawn_blocking(move || load_checkpoint(&path).unwrap_or_default())
+            .await
+            .unwrap_or_default()
     } else {
         PlaylistCheckpoint::default()
     };
@@ -422,8 +527,22 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
     options.base.duplicates = Some(duplicates);
     let shared_checkpoint = Arc::new(tokio::sync::Mutex::new(checkpoint));
     let checkpoint_for_tasks = shared_checkpoint.clone();
-    let checkpoint_file = checkpoint_path.clone();
     let cancellation_for_tasks = cancellation.clone();
+    let (checkpoint_tx, mut checkpoint_rx) =
+        tokio::sync::mpsc::unbounded_channel::<PlaylistCheckpoint>();
+    let checkpoint_writer = {
+        let path = checkpoint_path.clone();
+        tokio::spawn(async move {
+            while let Some(mut snapshot) = checkpoint_rx.recv().await {
+                while let Ok(newer) = checkpoint_rx.try_recv() {
+                    snapshot = newer;
+                }
+                let path = path.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || save_checkpoint(&path, &snapshot)).await;
+            }
+        })
+    };
 
     let jobs_input = playlist.entries.clone();
     let base = options.base.clone();
@@ -432,7 +551,7 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
     let results = futures::stream::iter(jobs_input.into_iter().enumerate()).map(|(idx, entry)| {
         let mut opts = base.clone();
         let shared_checkpoint = checkpoint_for_tasks.clone();
-        let checkpoint_file = checkpoint_file.clone();
+        let checkpoint_tx = checkpoint_tx.clone();
         let cancellation = cancellation_for_tasks.clone();
         let playlist_url = entry.url.clone();
         let source_url = entry.url.clone();
@@ -447,47 +566,47 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
                     },
                 );
             }
-            {
+            let existing_track = {
                 let cp = shared_checkpoint.lock().await;
-                if let Some(existing) = cp.tracks.get(&key) {
-                    let completed_ok = existing.status == CheckpointStatus::Completed
-                        && existing
-                            .output_path
-                            .as_ref()
-                            .map(|p| p.exists())
-                            .unwrap_or(false);
-                    let skipped_ok = existing.status == CheckpointStatus::Skipped;
-                    if resume && (completed_ok || skipped_ok) {
-                        return (
-                            idx,
-                            if completed_ok {
-                                TrackResult::Completed(ProcessedTrack {
-                                    output_path: existing.output_path.clone().unwrap(),
-                                    meta: TrackMeta::default(),
-                                    source_url,
-                                    playlist_index: Some(index),
-                                    auto_filled: true,
-                                })
-                            } else {
-                                TrackResult::Skipped {
-                                    reason: "checkpoint skipped".into(),
-                                    output_path: existing.output_path.clone(),
-                                }
-                            },
-                        );
-                    }
-                    if retry_failed
-                        && existing.status != CheckpointStatus::Failed
-                        && existing.status != CheckpointStatus::Pending
-                    {
-                        return (
-                            idx,
+                cp.tracks.get(&key).cloned()
+            };
+            if let Some(existing) = existing_track {
+                let completed_ok = existing.status == CheckpointStatus::Completed
+                    && match existing.output_path.as_ref() {
+                        Some(p) => tokio::fs::try_exists(p).await.unwrap_or(false),
+                        None => false,
+                    };
+                let skipped_ok = existing.status == CheckpointStatus::Skipped;
+                if resume && (completed_ok || skipped_ok) {
+                    return (
+                        idx,
+                        if completed_ok {
+                            TrackResult::Completed(Box::new(ProcessedTrack {
+                                output_path: existing.output_path.clone().unwrap(),
+                                meta: TrackMeta::default(),
+                                source_url,
+                                playlist_index: Some(index),
+                                auto_filled: true,
+                            }))
+                        } else {
                             TrackResult::Skipped {
-                                reason: "not retrying completed/skipped checkpoint entry".into(),
+                                reason: "checkpoint skipped".into(),
                                 output_path: existing.output_path.clone(),
-                            },
-                        );
-                    }
+                            }
+                        },
+                    );
+                }
+                if retry_failed
+                    && existing.status != CheckpointStatus::Failed
+                    && existing.status != CheckpointStatus::Pending
+                {
+                    return (
+                        idx,
+                        TrackResult::Skipped {
+                            reason: "not retrying completed/skipped checkpoint entry".into(),
+                            output_path: existing.output_path.clone(),
+                        },
+                    );
                 }
             }
             opts.playlist_index = Some(index);
@@ -546,9 +665,9 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
                 e.status = status;
                 e.output_path = output_path;
                 e.error = error;
-                let snapshot = cp.clone();
-                drop(cp);
-                let _ = save_checkpoint(&checkpoint_file, &snapshot);
+                // Send while holding the checkpoint lock so snapshots reach the writer
+                // in the same order in which they were produced.
+                let _ = checkpoint_tx.send(cp.clone());
             }
             (idx, result)
         }
@@ -557,8 +676,12 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
     // Bounded parallelism; results are restored to stable playlist order.
     let mut collected = results.buffer_unordered(jobs).collect::<Vec<_>>().await;
     collected.sort_by_key(|x| x.0);
-    let checkpoint_snapshot = shared_checkpoint.lock().await.clone();
-    let _ = save_checkpoint(&checkpoint_path, &checkpoint_snapshot);
+    {
+        let cp = shared_checkpoint.lock().await;
+        let _ = checkpoint_tx.send(cp.clone());
+    }
+    drop(checkpoint_tx);
+    let _ = checkpoint_writer.await;
 
     let mut outputs = Vec::new();
     let mut completed = 0;
@@ -616,10 +739,44 @@ pub fn save_checkpoint(path: &Path, checkpoint: &PlaylistCheckpoint) -> Result<(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = PathBuf::from(tmp_os);
     std::fs::write(&tmp, serde_json::to_vec_pretty(checkpoint)?)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err.into())
+        }
+    }
+}
+
+async fn reserve_output_path(
+    output_dir: PathBuf,
+    safe: String,
+    extension: &'static str,
+    reserved: Arc<Mutex<BTreeSet<PathBuf>>>,
+) -> Result<PathBuf> {
+    loop {
+        let existing = reserved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("output reservation lock poisoned"))?
+            .clone();
+        let dir = output_dir.clone();
+        let base = safe.clone();
+        let candidate = tokio::task::spawn_blocking(move || {
+            unique_path_reserve(&dir, &base, extension, Some(&existing))
+        })
+        .await
+        .context("output path worker")??;
+        let mut guard = reserved
+            .lock()
+            .map_err(|_| anyhow::anyhow!("output reservation lock poisoned"))?;
+        if guard.insert(candidate.clone()) {
+            return Ok(candidate);
+        }
+    }
 }
 
 fn providers_client() -> Result<reqwest::Client> {
@@ -682,7 +839,14 @@ pub fn temp_work_dir_public() -> PathBuf {
 struct TempDir(PathBuf);
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let path = self.0.clone();
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_dir_all(path);
+            });
+        } else {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -692,5 +856,114 @@ trait IfEmptyOwned {
 impl IfEmptyOwned for String {
     fn if_empty_owned(self, other: String) -> String {
         if self.is_empty() { other } else { self }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_roundtrip_is_atomic_and_leaves_no_temp_files() {
+        let root = std::env::temp_dir().join(format!("dlyt-cp-{}", uuid::Uuid::new_v4()));
+        let path = root.join(".dlyt-checkpoint.json");
+        let mut cp = PlaylistCheckpoint {
+            source_url: "https://www.youtube.com/playlist?list=PLtest".into(),
+            playlist_title: "Test".into(),
+            total: 2,
+            ..Default::default()
+        };
+        cp.tracks.insert(
+            "0".into(),
+            CheckpointTrack {
+                status: CheckpointStatus::Completed,
+                output_path: Some(root.join("01 A - T.mp3")),
+                error: None,
+                attempts: 1,
+                source_url: "https://www.youtube.com/watch?v=aaaa".into(),
+            },
+        );
+        cp.tracks.insert(
+            "1".into(),
+            CheckpointTrack {
+                status: CheckpointStatus::Failed,
+                output_path: None,
+                error: Some("network".into()),
+                attempts: 2,
+                source_url: "https://www.youtube.com/watch?v=bbbb".into(),
+            },
+        );
+        save_checkpoint(&path, &cp).unwrap();
+        let loaded = load_checkpoint(&path).unwrap();
+        assert_eq!(loaded.tracks.len(), 2);
+        assert_eq!(loaded.tracks["0"].status, CheckpointStatus::Completed);
+        assert_eq!(loaded.tracks["1"].attempts, 2);
+        assert_eq!(loaded.tracks["1"].error.as_deref(), Some("network"));
+
+        // Overwriting an existing checkpoint must succeed without leaving temp files.
+        let entry = cp.tracks.get_mut("1").unwrap();
+        entry.status = CheckpointStatus::Completed;
+        entry.error = None;
+        entry.output_path = Some(root.join("02 A - T.mp3"));
+        save_checkpoint(&path, &cp).unwrap();
+        let loaded = load_checkpoint(&path).unwrap();
+        assert_eq!(loaded.tracks["1"].status, CheckpointStatus::Completed);
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec![".dlyt-checkpoint.json".to_string()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_checkpoint_writes_do_not_corrupt_state() {
+        let root = std::env::temp_dir().join(format!("dlyt-cp-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(".dlyt-checkpoint.json");
+        let handles: Vec<_> = (0..8)
+            .map(|worker| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for round in 0..20 {
+                        let mut cp = PlaylistCheckpoint {
+                            source_url: format!("worker-{worker}"),
+                            total: 32,
+                            ..Default::default()
+                        };
+                        for i in 0..32 {
+                            cp.tracks.insert(
+                                i.to_string(),
+                                CheckpointTrack {
+                                    status: if (i + worker + round) % 2 == 0 {
+                                        CheckpointStatus::Completed
+                                    } else {
+                                        CheckpointStatus::Pending
+                                    },
+                                    output_path: None,
+                                    error: None,
+                                    attempts: round,
+                                    source_url: format!("https://example.invalid/{worker}/{i}"),
+                                },
+                            );
+                        }
+                        save_checkpoint(&path, &cp).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let cp = load_checkpoint(&path).unwrap();
+        assert_eq!(cp.tracks.len(), 32);
+        assert!(cp.source_url.starts_with("worker-"));
+        let temps: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|name| name != ".dlyt-checkpoint.json")
+            .collect();
+        assert!(temps.is_empty(), "leftover temp files: {temps:?}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

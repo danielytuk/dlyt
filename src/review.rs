@@ -178,11 +178,11 @@ pub fn edit_fields(meta: &mut TrackMeta) -> Result<()> {
             }
         }
     }
-    if let Some(v) = read_line("Extra comment []")? {
-        if !v.trim().is_empty() {
-            meta.extra_fields
-                .insert("comment".into(), v.trim().to_string());
-        }
+    if let Some(v) = read_line("Extra comment []")?
+        && !v.trim().is_empty()
+    {
+        meta.extra_fields
+            .insert("comment".into(), v.trim().to_string());
     }
     Ok(())
 }

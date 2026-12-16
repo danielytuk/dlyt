@@ -48,10 +48,10 @@ pub fn meta_from_ytmusic_json(item: &Value) -> Option<TrackMeta> {
         m.artist = artists(item);
     }
     m.album = s(item, "album").if_empty_owned(s(item, "albumName"));
-    if m.album.is_empty() {
-        if let Some(album) = item.get("album") {
-            m.album = s(album, "name").if_empty_owned(s(album, "title"));
-        }
+    if m.album.is_empty()
+        && let Some(album) = item.get("album")
+    {
+        m.album = s(album, "name").if_empty_owned(s(album, "title"));
     }
     m.album_artist = m.artist.clone();
     m.release_date = s(item, "releaseDate").if_empty_owned(s(item, "release_date"));
@@ -113,13 +113,13 @@ fn artists(item: &Value) -> String {
             }
         }
     }
-    if out.is_empty() {
-        if let Some(list) = item.get("artist").and_then(Value::as_array) {
-            for a in list {
-                let name = s(a, "name");
-                if !name.is_empty() {
-                    out.push(name);
-                }
+    if out.is_empty()
+        && let Some(list) = item.get("artist").and_then(Value::as_array)
+    {
+        for a in list {
+            let name = s(a, "name");
+            if !name.is_empty() {
+                out.push(name);
             }
         }
     }
@@ -128,17 +128,17 @@ fn artists(item: &Value) -> String {
 
 fn thumbnails(item: &Value) -> String {
     for key in ["thumbnails", "thumbnail", "images", "artwork"] {
-        if let Some(arr) = item.get(key).and_then(Value::as_array) {
-            if let Some(last) = arr.iter().rev().find_map(|t| {
+        if let Some(arr) = item.get(key).and_then(Value::as_array)
+            && let Some(last) = arr.iter().rev().find_map(|t| {
                 s(t, "url")
                     .if_empty_owned(s(t, "src"))
                     .if_empty_owned(s(t, "image"))
                     .if_empty_owned(s(t, "thumbnailUrl"))
                     .if_empty_owned(s(t, "thumbnail_url"))
                     .into_option()
-            }) {
-                return last;
-            }
+            })
+        {
+            return last;
         }
     }
     String::new()

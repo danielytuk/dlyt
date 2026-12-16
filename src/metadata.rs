@@ -3,6 +3,7 @@ use crate::model::*;
 use crate::providers::{self, FALLBACK_ORDER};
 use crate::scoring::{self, ScoringOptions};
 use anyhow::Result;
+use futures::future::BoxFuture;
 use reqwest::Client;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -21,10 +22,10 @@ impl DuplicateRegistry {
         !key.is_empty() && self.keys.lock().map(|x| x.contains(key)).unwrap_or(false)
     }
     pub fn mark_processed(&self, key: &str) {
-        if !key.is_empty() {
-            if let Ok(mut k) = self.keys.lock() {
-                k.insert(key.to_string());
-            }
+        if !key.is_empty()
+            && let Ok(mut k) = self.keys.lock()
+        {
+            k.insert(key.to_string());
         }
     }
     pub fn cached_result(&self, key: &str) -> Option<TrackMeta> {
@@ -61,6 +62,37 @@ pub struct MetadataEngine {
     pub learning: crate::learning::LearningStore,
 }
 
+trait RecognitionBackend: Send + Sync {
+    fn recognize<'a>(&'a self, stereo_44k: &'a [f32]) -> BoxFuture<'a, Result<Vec<TrackMeta>>>;
+    fn search<'a>(
+        &'a self,
+        provider: Provider,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TrackMeta>>>;
+}
+
+struct DefaultBackend<'a> {
+    client: &'a Client,
+}
+
+impl RecognitionBackend for DefaultBackend<'_> {
+    fn recognize<'a>(&'a self, stereo_44k: &'a [f32]) -> BoxFuture<'a, Result<Vec<TrackMeta>>> {
+        Box::pin(async move { providers::shazam::recognize_stereo_44k(stereo_44k).await })
+    }
+
+    fn search<'a>(
+        &'a self,
+        provider: Provider,
+        query: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<TrackMeta>>> {
+        Box::pin(
+            async move { providers::search_provider(self.client, provider, query, limit).await },
+        )
+    }
+}
+
 impl MetadataEngine {
     pub fn new(client: Client) -> Self {
         Self {
@@ -82,6 +114,21 @@ impl MetadataEngine {
         review: bool,
         duplicates: Option<&DuplicateRegistry>,
     ) -> MetadataResult {
+        let backend = DefaultBackend {
+            client: &self.client,
+        };
+        self.identify_with_backend(hints, stereo_44k, review, duplicates, &backend)
+            .await
+    }
+
+    async fn identify_with_backend(
+        &self,
+        hints: SourceHints,
+        stereo_44k: &[f32],
+        review: bool,
+        duplicates: Option<&DuplicateRegistry>,
+        backend: &dyn RecognitionBackend,
+    ) -> MetadataResult {
         let mut diagnostics = Vec::new();
         let mut candidates = Vec::new();
         let mut queried = Vec::new();
@@ -89,16 +136,16 @@ impl MetadataEngine {
 
         // Duplicate work sharing. We still render separate outputs; only metadata provider work is shared.
         let duplicate_key = duplicate_key(&hints);
-        if let Some(dups) = duplicates {
-            if dups.already_processed(&duplicate_key) {
-                diagnostics.push(format!(
-                    "duplicate track metadata reuse key={duplicate_key}"
-                ));
-            }
+        if let Some(dups) = duplicates
+            && dups.already_processed(&duplicate_key)
+        {
+            diagnostics.push(format!(
+                "duplicate track metadata reuse key={duplicate_key}"
+            ));
         }
 
         // Requirement: Shazam is always submitted first.
-        match providers::shazam::recognize_stereo_44k(stereo_44k).await {
+        match backend.recognize(stereo_44k).await {
             Ok(mut shazam_meta) => {
                 diagnostics.push(format!(
                     "Shazam returned {} candidate(s)",
@@ -114,20 +161,43 @@ impl MetadataEngine {
         }
         queried.push(Provider::Shazam.into());
 
-        if let Some(dups) = duplicates {
-            if let Some(mut cached) = dups.cached_result(&duplicate_key).filter(|_| !review) {
+        let fresh_shazam: Vec<TrackMeta> = candidates
+            .iter()
+            .filter(|c| c.provider() == Provider::Shazam)
+            .cloned()
+            .collect();
+        if let Some(dups) = duplicates
+            && let Some(mut cached) = dups.cached_result(&duplicate_key).filter(|_| !review)
+        {
+            if fresh_shazam.is_empty() {
+                // Cached metadata can only be reused when it agrees with a fresh Shazam
+                // result. With no usable Shazam match, secondary providers must still run.
+                diagnostics
+                    .push("duplicate track has no fresh Shazam match; continuing lookup".into());
+            } else {
+                let differs = fresh_shazam.iter().any(|fresh| {
+                    normalize_text(&fresh.title) != normalize_text(&cached.title)
+                        || normalize_text(&fresh.artist) != normalize_text(&cached.artist)
+                });
+                if !differs {
+                    diagnostics.push(
+                        "duplicate track stops after mandatory Shazam; cached metadata reused"
+                            .into(),
+                    );
+                    cached.source_url = hints.source_url.clone();
+                    return MetadataResult {
+                        chosen: Some(cached),
+                        candidates: Vec::new(),
+                        auto_filled: true,
+                        queried_providers: queried,
+                        diagnostics,
+                        stop_reason: "duplicate_track".into(),
+                    };
+                }
                 diagnostics.push(
-                    "duplicate track stops after mandatory Shazam; cached metadata reused".into(),
+                    "duplicate track cached metadata differs from fresh Shazam; continuing lookup"
+                        .into(),
                 );
-                cached.source_url = hints.source_url.clone();
-                return MetadataResult {
-                    chosen: Some(cached),
-                    candidates: Vec::new(),
-                    auto_filled: true,
-                    queried_providers: queried,
-                    diagnostics,
-                    stop_reason: "duplicate_track".into(),
-                };
             }
         }
 
@@ -144,7 +214,7 @@ impl MetadataEngine {
             .collect();
 
         while !providers_left.is_empty() {
-            let scored = score(&candidates, &hints, &diagnostics);
+            let scored = score(&candidates, &hints, &self.learning);
             if query_should_stop(&scored, CONFIDENCE_THRESHOLD) {
                 stop_reason = scoring::stop_reason(&scored, CONFIDENCE_THRESHOLD);
                 break;
@@ -160,7 +230,7 @@ impl MetadataEngine {
 
             diagnostics.push(format!("{} query: {query}", provider.name()));
             queried.push(provider.into());
-            match providers::search_provider(&self.client, provider, &query, 12).await {
+            match backend.search(provider, &query, 12).await {
                 Ok(results) => {
                     let n = results.len();
                     diagnostics.push(format!("{} returned {n} candidate(s)", provider.name()));
@@ -175,7 +245,7 @@ impl MetadataEngine {
             }
         }
 
-        let scored = score(&candidates, &hints, &diagnostics);
+        let scored = score(&candidates, &hints, &self.learning);
         if stop_reason.is_empty() {
             stop_reason = scoring::stop_reason(&scored, CONFIDENCE_THRESHOLD);
         }
@@ -194,15 +264,22 @@ impl MetadataEngine {
 
         if let Some(m) = chosen.as_mut() {
             m.source_url = hints.source_url.clone();
-            if !m.source.is_empty() {
-            } else {
+            if m.source.is_empty() {
                 m.source = m.provider().name().into();
             }
             if m.album_artist.trim().is_empty() {
                 m.album_artist = m.artist.clone();
             }
-            ensure_artwork(m).await;
-            ensure_lyrics(m).await;
+            let (artwork, lyrics) = tokio::join!(
+                fetch_artwork_if_needed(&self.client, m),
+                fetch_lyrics_if_needed(&self.client, m)
+            );
+            if let Some(art) = artwork {
+                m.artwork = Some(art);
+            }
+            if let Some(text) = lyrics {
+                m.lyrics = text;
+            }
             // Conservative cross-provider merge only for matching independently verified sources.
             let merged_meta = scoring::merge_top_candidate(&scored, None);
             m.extra_fields
@@ -241,15 +318,12 @@ impl MetadataEngine {
 fn score(
     candidates: &[TrackMeta],
     hints: &SourceHints,
-    _diagnostics: &[String],
+    learning: &crate::learning::LearningStore,
 ) -> Vec<ScoredCandidate> {
     let learned = crate::learning::adjustment_for(
-        candidates
-            .first()
-            .map(|x| x)
-            .unwrap_or(&TrackMeta::default()),
+        candidates.first().unwrap_or(&TrackMeta::default()),
         hints,
-        &crate::learning::load(),
+        learning,
     );
     let opts = ScoringOptions {
         learned_adjustment: learned,
@@ -312,6 +386,7 @@ pub fn source_hint_candidate(hints: &SourceHints) -> TrackMeta {
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn hints_from_title(
     raw_title: &str,
     channel: &str,
@@ -362,6 +437,28 @@ pub fn decorate_candidate(m: &mut TrackMeta, hints: &SourceHints, provider: Prov
         .or_insert_with(|| hints.duration_seconds.unwrap_or(0.0).to_string());
 }
 
+async fn fetch_artwork_if_needed(client: &Client, m: &TrackMeta) -> Option<Artwork> {
+    if m.artwork.is_some() || m.artwork_url.trim().is_empty() {
+        return None;
+    }
+    providers::fetch_artwork(client, &m.artwork_url).await.ok()
+}
+
+async fn fetch_lyrics_if_needed(client: &Client, m: &TrackMeta) -> Option<String> {
+    if !m.lyrics.trim().is_empty() {
+        return None;
+    }
+    let lyrics_id = m
+        .extra_fields
+        .get("lyrics_id")
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())?;
+    providers::jiosaavn::lyrics(client, lyrics_id)
+        .await
+        .ok()
+        .filter(|lyrics| !lyrics.trim().is_empty())
+}
+
 pub async fn ensure_artwork(m: &mut TrackMeta) {
     if m.artwork.is_some() || m.artwork_url.trim().is_empty() {
         return;
@@ -370,7 +467,7 @@ pub async fn ensure_artwork(m: &mut TrackMeta) {
         Ok(c) => c,
         Err(_) => return,
     };
-    if let Ok(art) = providers::fetch_artwork(&client, &m.artwork_url).await {
+    if let Some(art) = fetch_artwork_if_needed(&client, m).await {
         m.artwork = Some(art);
     }
 }
@@ -379,22 +476,12 @@ pub async fn ensure_lyrics(m: &mut TrackMeta) {
     if !m.lyrics.trim().is_empty() {
         return;
     }
-    let Some(lyrics_id) = m
-        .extra_fields
-        .get("lyrics_id")
-        .cloned()
-        .filter(|x| !x.is_empty())
-    else {
-        return;
-    };
     let client = match providers::http_client() {
         Ok(c) => c,
         Err(_) => return,
     };
-    if let Ok(lyrics) = providers::jiosaavn::lyrics(&client, &lyrics_id).await {
-        if !lyrics.trim().is_empty() {
-            m.lyrics = lyrics;
-        }
+    if let Some(text) = fetch_lyrics_if_needed(&client, m).await {
+        m.lyrics = text;
     }
 }
 
@@ -448,4 +535,201 @@ pub async fn enrich_after_user_choice(
     }
     ensure_artwork(&mut merged).await;
     Ok(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Provider, SourceHints, TrackMeta};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    struct MockBackend {
+        calls: Mutex<Vec<String>>,
+        shazam: Vec<TrackMeta>,
+        shazam_fails: bool,
+        search_results: BTreeMap<Provider, Vec<TrackMeta>>,
+    }
+
+    impl MockBackend {
+        fn new(shazam: Vec<TrackMeta>, shazam_fails: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                shazam,
+                shazam_fails,
+                search_results: BTreeMap::new(),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl RecognitionBackend for MockBackend {
+        fn recognize<'a>(
+            &'a self,
+            _stereo_44k: &'a [f32],
+        ) -> BoxFuture<'a, Result<Vec<TrackMeta>>> {
+            self.calls.lock().unwrap().push("recognize".into());
+            let result = if self.shazam_fails {
+                Err(anyhow::anyhow!("recognition unavailable"))
+            } else {
+                Ok(self.shazam.clone())
+            };
+            Box::pin(async move { result })
+        }
+
+        fn search<'a>(
+            &'a self,
+            provider: Provider,
+            query: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<TrackMeta>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("search:{}:{query}", provider.name()));
+            let results = self
+                .search_results
+                .get(&provider)
+                .cloned()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(results) })
+        }
+    }
+
+    fn engine() -> MetadataEngine {
+        MetadataEngine {
+            client: Client::new(),
+            disabled_providers: BTreeSet::new(),
+            learning: crate::learning::LearningStore::default(),
+        }
+    }
+
+    fn sample_hints() -> SourceHints {
+        hints_from_title(
+            "Tally Hall - Greener (Official Video)",
+            "Tally Hall",
+            "https://www.youtube.com/watch?v=abcdef",
+            "abcdef",
+            Some(180.0),
+            "",
+            None,
+            None,
+        )
+    }
+
+    fn confident_shazam_match() -> TrackMeta {
+        let mut m = TrackMeta::new(Provider::Shazam);
+        m.title = "Greener".into();
+        m.artist = "Tally Hall".into();
+        m.album = "Marvin's Marvelous Mechanical Museum".into();
+        m.album_artist = m.artist.clone();
+        m.extra_fields
+            .insert("duration_seconds".into(), "180".into());
+        m
+    }
+
+    #[tokio::test]
+    async fn shazam_runs_first_then_title_fallback_queries_secondary_providers() {
+        let backend = MockBackend::new(Vec::new(), false);
+        let result = engine()
+            .identify_with_backend(sample_hints(), &[0.0; 8820], false, None, &backend)
+            .await;
+        let calls = backend.calls();
+        assert_eq!(calls.first().map(String::as_str), Some("recognize"));
+        assert_eq!(calls.len(), 1 + FALLBACK_ORDER.len());
+        for (idx, provider) in FALLBACK_ORDER.iter().enumerate() {
+            assert_eq!(
+                calls[idx + 1],
+                format!("search:{}:Tally Hall Greener", provider.name())
+            );
+        }
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("Shazam returned 0"))
+        );
+    }
+
+    #[tokio::test]
+    async fn shazam_error_still_runs_title_fallback_queries() {
+        let backend = MockBackend::new(Vec::new(), true);
+        let result = engine()
+            .identify_with_backend(sample_hints(), &[0.0; 8820], false, None, &backend)
+            .await;
+        let calls = backend.calls();
+        assert_eq!(calls.first().map(String::as_str), Some("recognize"));
+        assert_eq!(calls.len(), 1 + FALLBACK_ORDER.len());
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|c| c.ends_with(":Tally Hall Greener"))
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("Shazam error (nonfatal)"))
+        );
+    }
+
+    #[tokio::test]
+    async fn confident_shazam_match_stops_before_secondary_providers() {
+        let backend = MockBackend::new(vec![confident_shazam_match()], false);
+        let result = engine()
+            .identify_with_backend(sample_hints(), &[0.0; 8820], false, None, &backend)
+            .await;
+        assert_eq!(backend.calls(), vec!["recognize".to_string()]);
+        assert!(result.auto_filled);
+        let chosen = result
+            .chosen
+            .expect("confident Shazam match should be chosen");
+        assert_eq!(chosen.provider(), Provider::Shazam);
+        assert_eq!(result.queried_providers, vec![Provider::Shazam.into()]);
+    }
+
+    #[tokio::test]
+    async fn cached_duplicate_still_submits_shazam_first() {
+        let hints = sample_hints();
+        let duplicates = DuplicateRegistry::new();
+        duplicates.mark_result(&duplicate_key(&hints), confident_shazam_match());
+        let backend = MockBackend::new(vec![confident_shazam_match()], false);
+        let result = engine()
+            .identify_with_backend(hints, &[0.0; 8820], false, Some(&duplicates), &backend)
+            .await;
+        assert_eq!(backend.calls(), vec!["recognize".to_string()]);
+        assert_eq!(result.stop_reason, "duplicate_track");
+        assert_eq!(result.queried_providers, vec![Provider::Shazam.into()]);
+        assert_eq!(result.chosen.unwrap().title, "Greener");
+    }
+
+    #[tokio::test]
+    async fn cached_duplicate_without_fresh_shazam_still_runs_fallback() {
+        let hints = sample_hints();
+        let duplicates = DuplicateRegistry::new();
+        duplicates.mark_result(&duplicate_key(&hints), confident_shazam_match());
+        let backend = MockBackend::new(Vec::new(), false);
+        let result = engine()
+            .identify_with_backend(hints, &[0.0; 8820], false, Some(&duplicates), &backend)
+            .await;
+        let calls = backend.calls();
+        assert_eq!(calls.first().map(String::as_str), Some("recognize"));
+        assert_eq!(calls.len(), 1 + FALLBACK_ORDER.len());
+        for (idx, provider) in FALLBACK_ORDER.iter().enumerate() {
+            assert_eq!(
+                calls[idx + 1],
+                format!("search:{}:Tally Hall Greener", provider.name())
+            );
+        }
+        assert_ne!(result.stop_reason, "duplicate_track");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.contains("no fresh Shazam match; continuing lookup"))
+        );
+    }
 }

@@ -170,3 +170,31 @@ fn hints() -> model::SourceHints {
         ..Default::default()
     }
 }
+
+#[test]
+fn watch_url_with_playlist_is_detected_and_can_be_stripped() {
+    let url = "https://www.youtube.com/watch?v=_oTcq5zJCk0&list=PL7tBPYQzCjeLvXv-s1fCCd5UHOTEITeBX&pp=0gcJCZEGa94AFGB0";
+    let intent = youtube::classify_youtube_url(url);
+    assert!(intent.is_playlist);
+    assert!(intent.has_list_param);
+    assert!(youtube::playlist_choice_needed(url));
+    assert_eq!(youtube::extract_youtube_id(url), "_oTcq5zJCk0");
+    assert_eq!(
+        youtube::extract_playlist_id(url),
+        "PL7tBPYQzCjeLvXv-s1fCCd5UHOTEITeBX"
+    );
+    let single = youtube::strip_playlist_from_watch_url(url);
+    assert!(single.contains("v=_oTcq5zJCk0"));
+    assert!(!single.contains("list="));
+    assert_eq!(youtube::extract_youtube_id(&single), "_oTcq5zJCk0");
+
+    let playlist_only = "https://www.youtube.com/playlist?list=PL7tBPYQzCjeLvXv-s1fCCd5UHOTEITeBX";
+    let intent = youtube::classify_youtube_url(playlist_only);
+    assert!(intent.is_playlist);
+    assert!(youtube::extract_youtube_id(playlist_only).is_empty());
+    assert!(!youtube::playlist_choice_needed(playlist_only));
+
+    let single_only = "https://www.youtube.com/watch?v=YcVPnX-nML4";
+    assert!(!youtube::classify_youtube_url(single_only).is_playlist);
+    assert!(!youtube::playlist_choice_needed(single_only));
+}

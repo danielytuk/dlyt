@@ -31,10 +31,9 @@ pub async fn search(client: &reqwest::Client, query: &str, limit: usize) -> Resu
             .get("deezer_track_id")
             .cloned()
             .filter(|x| !x.is_empty())
+            && let Ok(detail) = track_details(client, &id).await
         {
-            if let Ok(detail) = track_details(client, &id).await {
-                *m = crate::matching::merge_meta_scoped(m, &detail, true, false);
-            }
+            *m = crate::matching::merge_meta_scoped(m, &detail, true, false);
         }
     }
     Ok(out)
