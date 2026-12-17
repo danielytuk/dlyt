@@ -13,10 +13,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   GIT_DEFAULT_HASH: sha256
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
-  check:
-    name: Format, lint, tests, feature matrix
+  test:
+    name: Format, lint, tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +29,8 @@ jobs:
           components: rustfmt,clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install Linux Slint build dependencies
         run: |
@@ -43,6 +48,26 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+  features:
+    name: Feature matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install Linux Slint build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype-dev libssl-dev libclang-dev
 
       - name: Check without default features
         run: cargo check --all-targets --no-default-features
