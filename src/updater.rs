@@ -40,19 +40,19 @@ struct GitHubAsset {
 pub fn platform_asset_name() -> &'static str {
     #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
     {
-        "dlyt-x86_64-pc-windows-msvc.exe"
+        "DLYT-Windows-x64.exe"
     }
     #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
     {
-        "dlyt-aarch64-pc-windows-msvc.exe"
+        "DLYT-Windows-ARM64.exe"
     }
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     {
-        "dlyt-x86_64-unknown-linux-gnu"
+        "DLYT-Linux-x64"
     }
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     {
-        "dlyt-aarch64-unknown-linux-gnu"
+        "DLYT-Linux-ARM64"
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_os = "windows"),

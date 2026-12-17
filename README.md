@@ -4,6 +4,19 @@ DLYT is a lightweight native-Rust YouTube/music downloader, converter, metadata 
 
 > Only download publicly accessible content or content you are authorized to download. DLYT does not bypass login, age restrictions, access controls, DRM, or copyright protection.
 
+## Download
+
+Prebuilt releases include the GUI and all features. Choose the file for your computer:
+
+| Platform | File |
+| --- | --- |
+| Windows x64 (most PCs) | `DLYT-Windows-x64.exe` |
+| Windows on ARM64 (Snapdragon, some Surface devices) | `DLYT-Windows-ARM64.exe` |
+| Linux x64 (most PCs) | `DLYT-Linux-x64` |
+| Linux on ARM64 (Raspberry Pi, ARM servers) | `DLYT-Linux-ARM64` |
+
+See the [latest release](https://github.com/danielytuk/dlyt/releases/latest). `SHA256SUMS` contains checksums for verifying downloads.
+
 ## Build
 
 ```sh

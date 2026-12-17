@@ -57,19 +57,19 @@ jobs:
         include:
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            asset: dlyt-x86_64-pc-windows-msvc.exe
+            asset: DLYT-Windows-x64.exe
             binary: dlyt.exe
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-            asset: dlyt-aarch64-pc-windows-msvc.exe
+            asset: DLYT-Windows-ARM64.exe
             binary: dlyt.exe
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            asset: dlyt-x86_64-unknown-linux-gnu
+            asset: DLYT-Linux-x64
             binary: dlyt
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            asset: dlyt-aarch64-unknown-linux-gnu
+            asset: DLYT-Linux-ARM64
             binary: dlyt
     runs-on: ${{ matrix.os }}
     steps:
@@ -194,13 +194,13 @@ jobs:
           [[ "$tag" == v*.*.* ]]
           [[ "$version" == "$cargo_version" ]]
           mkdir -p release
-          find artifacts -type f -name 'dlyt-*' ! -name '*.sha256' -exec cp {} release/ \;
+          find artifacts -type f -name 'DLYT-*' ! -name '*.sha256' -exec cp {} release/ \;
           find artifacts -type f -name 'SHA256SUMS' -exec cp {} release/ \;
           required=(
-            dlyt-x86_64-pc-windows-msvc.exe
-            dlyt-aarch64-pc-windows-msvc.exe
-            dlyt-x86_64-unknown-linux-gnu
-            dlyt-aarch64-unknown-linux-gnu
+            DLYT-Windows-x64.exe
+            DLYT-Windows-ARM64.exe
+            DLYT-Linux-x64
+            DLYT-Linux-ARM64
           )
           for asset in "${required[@]}"; do test -f "release/$asset"; done
           test -f release/SHA256SUMS
@@ -210,12 +210,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cat > release-notes.md <<'EOF'
+          # Which file do I need?
+
+          DLYT is one complete app per platform. Download the file that matches your computer; you do not need the others.
+
+          | Your computer | Download |
+          | --- | --- |
+          | Windows x64 (most PCs) | `DLYT-Windows-x64.exe` |
+          | Windows on ARM64 (Snapdragon, some Surface devices) | `DLYT-Windows-ARM64.exe` |
+          | Linux x64 (most PCs) | `DLYT-Linux-x64` |
+          | Linux on ARM64 (Raspberry Pi, ARM servers) | `DLYT-Linux-ARM64` |
+
+          Every build includes the GUI, Shazam, YouTube, MP3, FLAC, updater, and YouTube Music. No Python, FFmpeg, yt-dlp, Deno, or other external runtime is required.
+
+          `SHA256SUMS` contains checksums for verifying downloads.
+          EOF
           gh release create "${GITHUB_REF_NAME}" \
-            release/dlyt-x86_64-pc-windows-msvc.exe \
-            release/dlyt-aarch64-pc-windows-msvc.exe \
-            release/dlyt-x86_64-unknown-linux-gnu \
-            release/dlyt-aarch64-unknown-linux-gnu \
+            release/DLYT-Windows-x64.exe \
+            release/DLYT-Windows-ARM64.exe \
+            release/DLYT-Linux-x64 \
+            release/DLYT-Linux-ARM64 \
             release/SHA256SUMS \
             --title "${GITHUB_REF_NAME}" \
-            --notes "DLYT ${GITHUB_REF_NAME}. Single native binary with all features included (GUI, Shazam, YouTube, MP3, FLAC, updater, YouTube Music); no Python, FFmpeg, yt-dlp, Deno, or external runtime required. See README.md. SHA256SUMS contains SHA-256 checksums for raw per-platform binaries." \
+            --notes-file release-notes.md \
             --verify-tag

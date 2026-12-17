@@ -124,16 +124,13 @@ fn jiosaavn_artwork_and_unescape() {
 #[test]
 fn checksummed_updater_requires_one_matching_sha256() {
     let hash = "a".repeat(64);
-    let sums = format!("{hash}  dlyt-x86_64-unknown-linux-gnu\n");
+    let sums = format!("{hash}  DLYT-Linux-x64\n");
     assert_eq!(
-        updater::checksum_for_asset(&sums, "dlyt-x86_64-unknown-linux-gnu"),
+        updater::checksum_for_asset(&sums, "DLYT-Linux-x64"),
         Some(hash.clone())
     );
     assert_eq!(
-        updater::checksum_for_asset(
-            &format!("{sums}{hash}  dlyt-x86_64-unknown-linux-gnu\n"),
-            "dlyt-x86_64-unknown-linux-gnu"
-        ),
+        updater::checksum_for_asset(&format!("{sums}{hash}  DLYT-Linux-x64\n"), "DLYT-Linux-x64"),
         None
     );
     assert_eq!(updater::checksum_for_asset(&sums, "missing"), None);
