@@ -178,11 +178,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - uses: actions/checkout@v4
 
       - name: Verify release version + artifacts
         shell: bash
