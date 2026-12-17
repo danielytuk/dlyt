@@ -17,8 +17,9 @@ env:
 
 jobs:
   test:
-    name: Format, lint, tests, feature matrix
+    name: Format, lint, tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -47,17 +48,9 @@ jobs:
       - name: Test
         run: cargo test --all-targets
 
-      - name: Check without default features
-        run: cargo check --all-targets --no-default-features
-
-      - name: Check core non-GUI feature set
-        run: cargo check --all-targets --no-default-features --features mp3,flac,youtube,shazam
-
-      - name: Check GUI-only feature set
-        run: cargo check --all-targets --no-default-features --features gui
-
   build:
     name: Build ${{ matrix.target }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -100,8 +93,8 @@ jobs:
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libfontconfig1-dev libfreetype-dev libssl-dev libclang-dev
 
-      - name: Build release
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Build release (all features)
+        run: cargo build --release --locked --all-features --target ${{ matrix.target }}
 
       - name: Package raw binary + checksum
         shell: bash
@@ -115,6 +108,29 @@ jobs:
           else
             (cd dist && shasum -a 256 "${{ matrix.asset }}") > "checksums/${{ matrix.asset }}.sha256"
           fi
+
+      - name: Smoke-test binary (all features included)
+        shell: bash
+        env:
+          DLYT_DISABLE_COMPONENT_UPDATES: "1"
+        run: |
+          set -euo pipefail
+          chmod +x "dist/${{ matrix.asset }}" || true
+          output="$("./dist/${{ matrix.asset }}" doctor)"
+          echo "$output"
+          for feature in \
+            "MP3 LAME=true" \
+            "FLAC=true" \
+            "Shazam=true" \
+            "YouTube=true" \
+            "SlintGUI=true" \
+            "Updater=true" \
+            "YouTubeMusic=true"; do
+            grep -qF "$feature" <<< "$output" || {
+              echo "::error::Missing expected compiled feature: $feature"
+              exit 1
+            }
+          done
 
       - name: Upload binary
         uses: actions/upload-artifact@v4
@@ -134,6 +150,7 @@ jobs:
     name: SHA256SUMS
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -157,6 +174,7 @@ jobs:
     name: Publish GitHub Release
     needs: [test, build, checksums]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -199,5 +217,5 @@ jobs:
             release/dlyt-aarch64-unknown-linux-gnu \
             release/SHA256SUMS \
             --title "${GITHUB_REF_NAME}" \
-            --notes "DLYT ${GITHUB_REF_NAME}. See README.md. SHA256SUMS contains SHA-256 checksums for raw per-platform binaries." \
+            --notes "DLYT ${GITHUB_REF_NAME}. Single native binary with all features included (GUI, Shazam, YouTube, MP3, FLAC, updater, YouTube Music); no Python, FFmpeg, yt-dlp, Deno, or external runtime required. See README.md. SHA256SUMS contains SHA-256 checksums for raw per-platform binaries." \
             --verify-tag
