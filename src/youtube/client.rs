@@ -379,14 +379,14 @@ impl NativeClient {
             }
             .await;
             match result {
-                Ok(_) => {
+                Ok(actual_duration) => {
                     return Ok(DownloadedAudio {
                         path: output,
                         title: resolved.title.clone(),
                         channel: resolved.channel.clone(),
                         source_url: canonical_video_url(video_id),
                         source_id: video_id.to_string(),
-                        duration_seconds: resolved.duration_seconds,
+                        duration_seconds: resolved.duration_seconds.or(Some(actual_duration)),
                         description: resolved.description.clone(),
                         source: format!("native-youtubei:{}", resolved.profile_name),
                         substituted: false,

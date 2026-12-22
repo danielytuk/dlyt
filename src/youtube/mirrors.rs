@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow};
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -208,13 +208,52 @@ fn make_audio(
 
 pub struct SamplecutSource;
 
+fn samplecut_key_from(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn samplecut_api_key() -> Option<String> {
+    samplecut_key_from(std::env::var("DLYT_SAMPLECUT_KEY").ok())
+}
+
+fn samplecut_error_detail(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text)
+        && let Some(err) = value.get("error")
+    {
+        let code = json_str(err, &["code"]);
+        let message = json_str(err, &["message"]);
+        let retryable = err.get("retryable").and_then(Value::as_bool);
+        if !code.is_empty() || !message.is_empty() {
+            let flag = match retryable {
+                Some(true) => " [retryable]",
+                Some(false) => " [not retryable]",
+                None => "",
+            };
+            return format!("samplecut HTTP {status} {code}: {message}{flag}");
+        }
+    }
+    format!(
+        "samplecut HTTP {status}: {}",
+        text.chars().take(200).collect::<String>()
+    )
+}
+
 impl AudioSource for SamplecutSource {
     fn name(&self) -> &'static str {
         "samplecut"
     }
 
+    fn available(&self, _ctx: &SourceContext) -> bool {
+        samplecut_api_key().is_some()
+    }
+
     fn fetch<'a>(&'a self, ctx: &'a SourceContext) -> BoxFuture<'a, Result<DownloadedAudio>> {
         Box::pin(async move {
+            let api_key = samplecut_api_key().ok_or_else(|| {
+                anyhow!("samplecut requires DLYT_SAMPLECUT_KEY (free API key from samplecut.app)")
+            })?;
             std::fs::create_dir_all(&ctx.work_dir)?;
             ctx.options.report("Requesting Samplecut conversion…");
             let api = api_client()?;
@@ -222,6 +261,7 @@ impl AudioSource for SamplecutSource {
             let response = api
                 .post("https://api.samplecut.app/v1/downloads")
                 .header("Accept", "application/json")
+                .header("Authorization", format!("Bearer {api_key}"))
                 .header("Origin", "https://samplecut.app")
                 .header("Referer", "https://samplecut.app/")
                 .json(&serde_json::json!({
@@ -229,19 +269,24 @@ impl AudioSource for SamplecutSource {
                     "format": "mp3",
                     "response": "url"
                 }))
-                .timeout(Duration::from_secs(45))
+                // The endpoint is synchronous and documents calls up to 210s;
+                // the overall download budget still bounds this attempt.
+                .timeout(Duration::from_secs(210))
                 .send()
                 .await
                 .context("samplecut request")?;
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             if !status.is_success() {
-                anyhow::bail!(
-                    "samplecut HTTP {status}: {}",
-                    text.chars().take(200).collect::<String>()
-                );
+                anyhow::bail!("{}", samplecut_error_detail(status, &text));
             }
             let value: Value = serde_json::from_str(&text).context("samplecut response JSON")?;
+            if value.get("full").and_then(Value::as_bool) == Some(false)
+                || value.get("start_sec").is_some()
+                || value.get("end_sec").is_some()
+            {
+                anyhow::bail!("samplecut returned a trimmed clip instead of the full track");
+            }
             let raw = json_str(
                 &value,
                 &[
@@ -278,6 +323,8 @@ impl AudioSource for SamplecutSource {
             } else {
                 raw
             };
+            let response_title = json_str(&value, &["title"]);
+            let duration = json_f32(&value, &["track_duration_sec"]);
             let url = resolve_url("https://api.samplecut.app/", &raw);
             let out = ctx
                 .work_dir
@@ -289,13 +336,18 @@ impl AudioSource for SamplecutSource {
             ];
             let dl = download_client()?;
             fetch_stream(&dl, &url, &out, &headers, None, ctx).await?;
-            let (title, channel) = oembed_meta(&ctx.video_id).await;
+            let (oembed_title, channel) = oembed_meta(&ctx.video_id).await;
+            let title = if oembed_title.is_empty() {
+                response_title
+            } else {
+                oembed_title
+            };
             Ok(make_audio(
                 out,
                 ctx,
                 title,
                 channel,
-                None,
+                duration,
                 String::new(),
                 "samplecut",
             ))
@@ -405,6 +457,10 @@ impl AudioSource for GenDownloadSource {
         "gendownload"
     }
 
+    fn validated_output(&self) -> bool {
+        true
+    }
+
     fn fetch<'a>(&'a self, ctx: &'a SourceContext) -> BoxFuture<'a, Result<DownloadedAudio>> {
         Box::pin(async move {
             std::fs::create_dir_all(&ctx.work_dir)?;
@@ -503,6 +559,180 @@ impl AudioSource for GenDownloadSource {
             Err(anyhow!(
                 "gendownload returned no valid audio: {}",
                 errors.join("; ")
+            ))
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// yt-dl (public testing instance or self-hosted override)
+// ---------------------------------------------------------------------------
+
+const YTDL_PUBLIC_BASE: &str = "https://yt.gifted.co.ke";
+
+pub struct YtDlSource;
+
+fn ytdl_base_from(value: Option<String>) -> String {
+    value
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| YTDL_PUBLIC_BASE.to_string())
+}
+
+fn ytdl_base_url() -> String {
+    ytdl_base_from(std::env::var("DLYT_YTDL_URL").ok())
+}
+
+fn ytdl_error_detail(status: reqwest::StatusCode, text: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        let error = json_str(&value, &["error"]);
+        if !error.is_empty() {
+            return format!("yt-dl HTTP {status}: {error}");
+        }
+    }
+    format!(
+        "yt-dl HTTP {status}: {}",
+        text.chars().take(200).collect::<String>()
+    )
+}
+
+struct YtDlLink {
+    title: String,
+    author: String,
+    duration: Option<f32>,
+    audio_url: String,
+    ext: &'static str,
+}
+
+fn parse_ytdl_response(base: &str, value: &Value) -> Result<YtDlLink> {
+    let results = value.get("results").ok_or_else(|| {
+        let error = json_str(value, &["error"]);
+        if error.is_empty() {
+            anyhow!("yt-dl response missing results")
+        } else {
+            anyhow!("yt-dl: {error}")
+        }
+    })?;
+    let probe = results.get("probe");
+    let probe_ok = probe.and_then(|p| p.get("ok")).and_then(Value::as_bool);
+    let probe_detail = probe.map(|p| json_str(p, &["detail"])).unwrap_or_default();
+    if probe_ok != Some(true) {
+        if probe_detail.is_empty() {
+            anyhow::bail!("yt-dl did not confirm a complete stream (route probe failed)");
+        }
+        anyhow::bail!("yt-dl route probe failed: {probe_detail}");
+    }
+    let streaming = results
+        .pointer("/streaming/audioUrl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let raw_url = if streaming.is_empty() {
+        results
+            .pointer("/download/audioUrl")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+    } else {
+        streaming
+    };
+    if raw_url.is_empty() {
+        anyhow::bail!("yt-dl returned no audio URL");
+    }
+    let audio_url = resolve_url(base, raw_url);
+    if !(audio_url.starts_with("http://") || audio_url.starts_with("https://")) {
+        anyhow::bail!("yt-dl returned an invalid audio URL");
+    }
+    let format = results
+        .pointer("/audio/format")
+        .and_then(Value::as_str)
+        .unwrap_or("m4a")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match format.as_str() {
+        "" | "m4a" | "mp4" | "aac" => "m4a",
+        "mp3" => "mp3",
+        other => anyhow::bail!("yt-dl returned unsupported audio format: {other}"),
+    };
+    Ok(YtDlLink {
+        title: json_str(results, &["title"]),
+        author: json_str(results, &["author", "channel"]),
+        duration: json_f32(results, &["durationSeconds"]),
+        audio_url,
+        ext,
+    })
+}
+
+impl AudioSource for YtDlSource {
+    fn name(&self) -> &'static str {
+        "yt-dl"
+    }
+
+    fn fetch<'a>(&'a self, ctx: &'a SourceContext) -> BoxFuture<'a, Result<DownloadedAudio>> {
+        Box::pin(async move {
+            std::fs::create_dir_all(&ctx.work_dir)?;
+            ctx.options.report("Requesting yt-dl audio…");
+            let base = ytdl_base_url();
+            if !(base.starts_with("http://") || base.starts_with("https://")) {
+                anyhow::bail!("yt-dl base URL must start with http:// or https://: {base}");
+            }
+            let api = api_client()?;
+            let mut endpoint =
+                url::Url::parse(&format!("{base}/api/dl")).context("yt-dl endpoint URL")?;
+            endpoint
+                .query_pairs_mut()
+                .append_pair("url", &canonical_video_url(&ctx.video_id))
+                .append_pair("quality", "240")
+                .append_pair("audioFormat", "m4a");
+            let response = api
+                .get(endpoint)
+                .header("Accept", "application/json")
+                .timeout(Duration::from_secs(30))
+                .send()
+                .await
+                .context("yt-dl request")?;
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if !status.is_success() {
+                anyhow::bail!("{}", ytdl_error_detail(status, &text));
+            }
+            let value: Value = serde_json::from_str(&text).context("yt-dl response JSON")?;
+            let link = parse_ytdl_response(&base, &value)?;
+            let out = ctx
+                .work_dir
+                .join(format!("ytdl-{}.{}", uuid::Uuid::new_v4(), link.ext));
+            let headers = vec![
+                ("Referer".to_string(), format!("{base}/")),
+                ("Accept".to_string(), "*/*".to_string()),
+            ];
+            let dl = download_client()?;
+            // The API's audio.sizeBytes describes the source stream, but the
+            // server remuxes with FFmpeg before serving, so the delivered file
+            // can differ slightly. Let the download check Content-Length and
+            // the shared decode/duration gate verify completeness instead.
+            fetch_stream(&dl, &link.audio_url, &out, &headers, None, ctx).await?;
+            let mut title = link.title;
+            let mut channel = link.author;
+            if title.is_empty() || channel.is_empty() {
+                let (oembed_title, oembed_channel) = oembed_meta(&ctx.video_id).await;
+                if title.is_empty() {
+                    title = oembed_title;
+                }
+                if channel.is_empty() {
+                    channel = oembed_channel;
+                }
+            }
+            if title.is_empty() {
+                title = format!("YouTube {}", ctx.video_id);
+            }
+            Ok(make_audio(
+                out,
+                ctx,
+                title,
+                channel,
+                link.duration,
+                String::new(),
+                "yt-dl",
             ))
         })
     }
@@ -705,6 +935,13 @@ impl AudioSource for TubeOfflineSource {
 
 static INVIDIOUS_INSTANCES: OnceLock<Vec<String>> = OnceLock::new();
 static PIPED_INSTANCES: OnceLock<Vec<String>> = OnceLock::new();
+static PREFERRED_INVIDIOUS: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PREFERRED_PIPED: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// A single mirror may accept the API request but stall on the media download.
+/// Bound each instance so one dead mirror cannot consume the whole track budget
+/// before later sources get a chance.
+const MIRROR_INSTANCE_TIMEOUT: Duration = Duration::from_secs(45);
 
 const INVIDIOUS_SEEDS: &[&str] = &[
     "https://yt.chocolatemoo53.com",
@@ -873,16 +1110,67 @@ pub(crate) async fn piped_instance_urls(client: &reqwest::Client) -> Vec<String>
     list
 }
 
-fn ordered_instances(instances: Vec<String>) -> Vec<String> {
+fn prioritized_instances(instances: Vec<String>, preferred: Option<&str>) -> Vec<String> {
+    let Some(preferred) = preferred.map(|p| p.trim().trim_end_matches('/')) else {
+        return instances;
+    };
+    let Some(pos) = instances
+        .iter()
+        .position(|url| url.trim_end_matches('/') == preferred)
+    else {
+        return instances;
+    };
+    let mut ordered = instances;
+    let chosen = ordered.remove(pos);
+    ordered.insert(0, chosen);
+    ordered
+}
+
+fn ordered_instances(instances: Vec<String>, preferred: Option<&str>) -> Vec<String> {
     let healthy: Vec<String> = instances
         .iter()
         .filter(|url| !instance_in_cooldown(url))
         .cloned()
         .collect();
-    if healthy.is_empty() {
+    let chosen = if healthy.is_empty() {
         instances
     } else {
         healthy
+    };
+    prioritized_instances(chosen, preferred)
+}
+
+fn preferred_instance(slot: &'static OnceLock<Mutex<Option<String>>>) -> Option<String> {
+    slot.get()
+        .and_then(|lock| lock.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+fn remember_preferred_instance(slot: &'static OnceLock<Mutex<Option<String>>>, url: &str) {
+    let slot = slot.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(url.trim_end_matches('/').to_string());
+    }
+}
+
+async fn try_instance<T, F>(
+    ctx: &SourceContext,
+    future: F,
+) -> std::result::Result<Result<T>, String>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let remaining = ctx.remaining();
+    if remaining.is_zero() {
+        return Err("download budget exhausted".to_string());
+    }
+    let limit = remaining.min(MIRROR_INSTANCE_TIMEOUT);
+    match tokio::time::timeout(limit, future).await {
+        Ok(result) => Ok(result),
+        Err(_) => Err(format!(
+            "instance attempt timed out after {:.1}s",
+            limit.as_secs_f32()
+        )),
     }
 }
 
@@ -938,7 +1226,7 @@ async fn download_invidious_instance(
     choices.sort_by(|a, b| {
         let am = (a.1.contains("mp4") || a.1.contains("m4a") || a.1.contains("aac")) as i32;
         let bm = (b.1.contains("mp4") || b.1.contains("m4a") || b.1.contains("aac")) as i32;
-        (bm, b.2).cmp(&(am, a.2))
+        bm.cmp(&am).then_with(|| b.2.cmp(&a.2))
     });
     if choices.is_empty() {
         anyhow::bail!("invidious {base}: no audio stream");
@@ -990,19 +1278,35 @@ impl AudioSource for InvidiousSource {
             std::fs::create_dir_all(&ctx.work_dir)?;
             let api = api_client()?;
             let dl = download_client()?;
-            let instances = ordered_instances(invidious_instance_urls(&api).await);
+            let preferred = preferred_instance(&PREFERRED_INVIDIOUS);
+            let instances =
+                ordered_instances(invidious_instance_urls(&api).await, preferred.as_deref());
             let mut errs = Vec::new();
             for base in instances {
                 if ctx.options.is_cancelled() {
                     anyhow::bail!("download cancelled");
                 }
-                match download_invidious_instance(&api, &dl, &base, ctx, "invidious").await {
-                    Ok(audio) => {
+                if ctx.remaining().is_zero() {
+                    errs.push(format!("{base}: skipped (download budget exhausted)"));
+                    break;
+                }
+                match try_instance(
+                    ctx,
+                    download_invidious_instance(&api, &dl, &base, ctx, "invidious"),
+                )
+                .await
+                {
+                    Ok(Ok(audio)) => {
                         note_instance_success(&base);
+                        remember_preferred_instance(&PREFERRED_INVIDIOUS, &base);
                         return Ok(audio);
                     }
-                    Err(e) => {
-                        let msg = e.to_string();
+                    Ok(Err(e)) => {
+                        let msg = format!("{e:#}");
+                        note_instance_failure(&base, &msg);
+                        errs.push(format!("{base}: {msg}"));
+                    }
+                    Err(msg) => {
                         note_instance_failure(&base, &msg);
                         errs.push(format!("{base}: {msg}"));
                     }
@@ -1129,7 +1433,7 @@ async fn download_piped_instance(
     choices.sort_by(|a, b| {
         let am = (a.1.contains("mp4") || a.1.contains("m4a") || a.1.contains("aac")) as i32;
         let bm = (b.1.contains("mp4") || b.1.contains("m4a") || b.1.contains("aac")) as i32;
-        (bm, b.2).cmp(&(am, a.2))
+        bm.cmp(&am).then_with(|| b.2.cmp(&a.2))
     });
     if choices.is_empty() {
         anyhow::bail!("piped {base}: no audio stream");
@@ -1194,19 +1498,30 @@ impl AudioSource for PipedSource {
             std::fs::create_dir_all(&ctx.work_dir)?;
             let api = api_client()?;
             let dl = download_client()?;
-            let instances = ordered_instances(piped_instance_urls(&api).await);
+            let preferred = preferred_instance(&PREFERRED_PIPED);
+            let instances =
+                ordered_instances(piped_instance_urls(&api).await, preferred.as_deref());
             let mut errs = Vec::new();
             for base in instances {
                 if ctx.options.is_cancelled() {
                     anyhow::bail!("download cancelled");
                 }
-                match download_piped_instance(&api, &dl, &base, ctx).await {
-                    Ok(audio) => {
+                if ctx.remaining().is_zero() {
+                    errs.push(format!("{base}: skipped (download budget exhausted)"));
+                    break;
+                }
+                match try_instance(ctx, download_piped_instance(&api, &dl, &base, ctx)).await {
+                    Ok(Ok(audio)) => {
                         note_instance_success(&base);
+                        remember_preferred_instance(&PREFERRED_PIPED, &base);
                         return Ok(audio);
                     }
-                    Err(e) => {
-                        let msg = e.to_string();
+                    Ok(Err(e)) => {
+                        let msg = format!("{e:#}");
+                        note_instance_failure(&base, &msg);
+                        errs.push(format!("{base}: {msg}"));
+                    }
+                    Err(msg) => {
                         note_instance_failure(&base, &msg);
                         errs.push(format!("{base}: {msg}"));
                     }
@@ -1244,5 +1559,121 @@ impl AudioSource for CatalogSource {
             audio.substituted = true;
             Ok(audio)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn samplecut_key_ignores_blank_values() {
+        assert_eq!(samplecut_key_from(None), None);
+        assert_eq!(samplecut_key_from(Some("   ".into())), None);
+        assert_eq!(
+            samplecut_key_from(Some(" sc_test ".into())),
+            Some("sc_test".into())
+        );
+    }
+
+    #[test]
+    fn preferred_instance_moves_to_front() {
+        let instances = vec![
+            "https://a.example".to_string(),
+            "https://b.example/".to_string(),
+            "https://c.example".to_string(),
+        ];
+        assert_eq!(
+            prioritized_instances(instances.clone(), Some("https://b.example")),
+            vec![
+                "https://b.example/".to_string(),
+                "https://a.example".to_string(),
+                "https://c.example".to_string(),
+            ]
+        );
+        assert_eq!(prioritized_instances(instances.clone(), None), instances);
+        assert_eq!(
+            prioritized_instances(instances.clone(), Some("https://missing.example")),
+            instances
+        );
+    }
+
+    #[test]
+    fn ytdl_base_normalizes_override_and_defaults_to_public_instance() {
+        assert_eq!(ytdl_base_from(None), YTDL_PUBLIC_BASE);
+        assert_eq!(ytdl_base_from(Some("   ".into())), YTDL_PUBLIC_BASE);
+        assert_eq!(
+            ytdl_base_from(Some(" https://yt.example/ ".into())),
+            "https://yt.example"
+        );
+    }
+
+    #[test]
+    fn ytdl_response_parses_confirmed_audio() {
+        let value = serde_json::json!({
+            "creator": "Gifted Tech",
+            "results": {
+                "title": "Track Title",
+                "author": "Channel",
+                "durationSeconds": 285,
+                "probe": { "ok": true, "detail": "hls last segment 200" },
+                "audio": { "format": "m4a", "sizeBytes": 4613618 },
+                "streaming": {
+                    "audioUrl": "https://yt.example/api/file/token/audio"
+                },
+                "download": {
+                    "audioUrl": "https://yt.example/api/file/token/audio?download=true"
+                }
+            }
+        });
+        let link = parse_ytdl_response("https://yt.example", &value).unwrap();
+        assert_eq!(link.title, "Track Title");
+        assert_eq!(link.author, "Channel");
+        assert_eq!(link.duration, Some(285.0));
+        assert_eq!(link.audio_url, "https://yt.example/api/file/token/audio");
+        assert_eq!(link.ext, "m4a");
+    }
+
+    #[test]
+    fn ytdl_response_falls_back_to_download_url_and_requires_probe() {
+        let value = serde_json::json!({
+            "results": {
+                "probe": { "ok": true },
+                "download": { "audioUrl": "/api/file/token/audio?download=true" }
+            }
+        });
+        let link = parse_ytdl_response("https://yt.example", &value).unwrap();
+        assert_eq!(
+            link.audio_url,
+            "https://yt.example/api/file/token/audio?download=true"
+        );
+        assert_eq!(link.ext, "m4a");
+
+        let failed_probe = serde_json::json!({
+            "results": {
+                "probe": { "ok": false, "detail": "preview only" },
+                "streaming": { "audioUrl": "https://yt.example/audio" }
+            }
+        });
+        let err = parse_ytdl_response("https://yt.example", &failed_probe)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("preview only"), "{err}");
+
+        let missing_probe = serde_json::json!({
+            "results": { "streaming": { "audioUrl": "https://yt.example/audio" } }
+        });
+        assert!(parse_ytdl_response("https://yt.example", &missing_probe).is_err());
+    }
+
+    #[test]
+    fn ytdl_response_surfaces_api_error() {
+        let value = serde_json::json!({ "error": "rate limited" });
+        let err = parse_ytdl_response("https://yt.example", &value)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("rate limited"), "{err}");
     }
 }

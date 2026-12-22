@@ -57,6 +57,7 @@ pub struct AudioProbe {
 /// Decode every packet without retaining samples, counting frames and errors.
 /// Unlike the conversion path, this does not silently ignore decoder failures.
 pub fn probe_audio(path: &Path) -> Result<AudioProbe> {
+    use std::io::{Read, Seek, SeekFrom};
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::errors::Error as SymphoniaError;
     use symphonia::core::formats::FormatOptions;
@@ -64,14 +65,13 @@ pub fn probe_audio(path: &Path) -> Result<AudioProbe> {
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
+    let mut file = File::open(path)?;
     let container = {
-        use std::io::Read;
         let mut head = [0u8; 16];
-        let mut f = File::open(path)?;
-        let n = f.read(&mut head).unwrap_or(0);
+        let n = file.read(&mut head).unwrap_or(0);
         detect_container(&head[..n]).to_string()
     };
-    let file = File::open(path)?;
+    file.seek(SeekFrom::Start(0))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let hint = Hint::new();
     let probed = symphonia::default::get_probe()
@@ -89,7 +89,7 @@ pub fn probe_audio(path: &Path) -> Result<AudioProbe> {
         .ok_or_else(|| anyhow!("no default audio track"))?;
     let track_id = track.id;
     let mut sample_rate = track.codec_params.sample_rate.unwrap_or(0);
-    let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
+    let mut channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
     let expected_frames = track.codec_params.n_frames.filter(|n| *n > 0);
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -135,9 +135,8 @@ pub fn probe_audio(path: &Path) -> Result<AudioProbe> {
         match decoder.decode(&packet) {
             Ok(decoded) => {
                 let spec = *decoded.spec();
-                if sample_rate == 0 {
-                    sample_rate = spec.rate;
-                }
+                sample_rate = spec.rate;
+                channels = spec.channels.count().max(1);
                 decoded_frames += decoded.frames() as u64;
             }
             Err(SymphoniaError::ResetRequired) => {
@@ -253,17 +252,28 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
         .codec_params
         .sample_rate
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
-    let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
+    let params_channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
     let capacity_hint = track
         .codec_params
         .n_frames
         .and_then(|n| usize::try_from(n).ok())
-        .and_then(|n| n.checked_mul(channels.max(1)))
+        .and_then(|n| n.checked_mul(params_channels.max(1)))
         .map(|n| n.min(16_000_000))
         .unwrap_or(0);
     let mut decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
     let mut samples = Vec::with_capacity(capacity_hint);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut buf_rate = 0u32;
+    let mut buf_channels = 0usize;
+    let mut buf_frames = 0usize;
+    // Container metadata and decoder output can disagree (for example an AAC
+    // stream whose sample entry says mono while the decoder emits stereo).
+    // Always trust the decoded signal specification for interleaving and
+    // resampling, otherwise the output is duplicated and plays at the wrong
+    // speed. Both values are updated from the first successfully decoded frame.
+    let mut actual_rate = sample_rate;
+    let mut actual_channels = params_channels.max(1);
 
     while let Ok(packet) = format.next_packet() {
         if packet.track_id() != track_id {
@@ -274,8 +284,22 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
             Err(_) => continue,
         };
         let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        actual_rate = spec.rate;
+        actual_channels = channels;
         let max_frames = decoded.capacity() as u64;
-        let mut sample_buf = SampleBuffer::<f32>::new(max_frames, spec);
+        let frames_needed = usize::try_from(max_frames).unwrap_or(usize::MAX);
+        if sample_buf.is_none()
+            || buf_rate != spec.rate
+            || buf_channels != channels
+            || buf_frames < frames_needed
+        {
+            sample_buf = Some(SampleBuffer::<f32>::new(max_frames, spec));
+            buf_rate = spec.rate;
+            buf_channels = channels;
+            buf_frames = frames_needed;
+        }
+        let sample_buf = sample_buf.as_mut().expect("sample buffer initialized");
         sample_buf.copy_interleaved_ref(decoded);
         samples.extend_from_slice(sample_buf.samples());
     }
@@ -283,12 +307,12 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
         return Err(anyhow!("no audio samples decoded"));
     }
     // Source sample count can have trailing incomplete frames; trim.
-    let frames = samples.len() / channels.max(1);
-    samples.truncate(frames * channels.max(1));
+    let frames = samples.len() / actual_channels;
+    samples.truncate(frames * actual_channels);
     Ok(NativeDecoded {
         samples,
-        sample_rate,
-        channels,
+        sample_rate: actual_rate,
+        channels: actual_channels,
     })
 }
 
@@ -372,39 +396,44 @@ pub fn resample_interleaved(
         channels,
     )
     .map_err(|e| anyhow!("resampler init: {e}"))?;
+    let mut input_chunk: Vec<Vec<f32>> = vec![vec![0.0; chunk_size]; channels];
+    let mut output_chunk = rubato::Resampler::output_buffer_allocate(&resampler, false);
     let mut output_planar: Vec<Vec<f32>> = vec![Vec::new(); channels];
     let mut pos = 0usize;
     while pos + chunk_size <= frames {
-        let chunk: Vec<Vec<f32>> = planar
-            .iter()
-            .map(|ch| ch[pos..pos + chunk_size].to_vec())
-            .collect();
-        let out = rubato::Resampler::process(&mut resampler, &chunk, None)
-            .map_err(|e| anyhow!("resample: {e}"))?;
         for ch in 0..channels {
-            output_planar[ch].extend_from_slice(&out[ch]);
+            input_chunk[ch].copy_from_slice(&planar[ch][pos..pos + chunk_size]);
+        }
+        let (_, produced) = rubato::Resampler::process_into_buffer(
+            &mut resampler,
+            &input_chunk,
+            &mut output_chunk,
+            None,
+        )
+        .map_err(|e| anyhow!("resample: {e}"))?;
+        for ch in 0..channels {
+            output_planar[ch].extend_from_slice(&output_chunk[ch][..produced]);
         }
         pos += chunk_size;
     }
     // Process final padded chunk if needed.
     if pos < frames {
         let remaining = frames - pos;
-        let mut chunk: Vec<Vec<f32>> = planar
-            .iter()
-            .map(|ch| {
-                let mut v = ch[pos..].to_vec();
-                v.resize(chunk_size, 0.0);
-                v
-            })
-            .collect();
-        let out = rubato::Resampler::process(&mut resampler, &chunk, None)
-            .map_err(|e| anyhow!("resample tail: {e}"))?;
-        let wanted = ((remaining as f64 * ratio).ceil() as usize).min(out[0].len());
         for ch in 0..channels {
-            output_planar[ch].extend_from_slice(&out[ch][..wanted]);
+            input_chunk[ch].fill(0.0);
+            input_chunk[ch][..remaining].copy_from_slice(&planar[ch][pos..]);
         }
-        // Reset not needed; drop resampler.
-        let _ = &mut chunk;
+        let (_, produced) = rubato::Resampler::process_into_buffer(
+            &mut resampler,
+            &input_chunk,
+            &mut output_chunk,
+            None,
+        )
+        .map_err(|e| anyhow!("resample tail: {e}"))?;
+        let wanted = ((remaining as f64 * ratio).ceil() as usize).min(produced);
+        for ch in 0..channels {
+            output_planar[ch].extend_from_slice(&output_chunk[ch][..wanted]);
+        }
     }
 
     let expected = ((frames as f64 * ratio).round() as usize).max(1);
@@ -514,6 +543,8 @@ pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
     let samples_per_chunk = frames_per_chunk * TARGET_CHANNELS;
     let mut encoded = Vec::new();
     let mut input = Vec::<i16>::with_capacity(samples_per_chunk);
+    let mut out_buf =
+        Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(frames_per_chunk));
     for chunk in stereo_44k.chunks(samples_per_chunk) {
         input.clear();
         input.extend(chunk.iter().map(|x| {
@@ -523,13 +554,12 @@ pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
         if input.len() < samples_per_chunk {
             input.resize(samples_per_chunk, 0);
         }
-        let mut out_buf =
-            Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(frames_per_chunk));
+        out_buf.clear();
         let encoded_size = encoder
             .encode(InterleavedPcm(&input), out_buf.spare_capacity_mut())
             .map_err(|e| anyhow!("LAME encode: {e}"))?;
         unsafe {
-            out_buf.set_len(out_buf.len() + encoded_size);
+            out_buf.set_len(encoded_size);
         }
         encoded.extend_from_slice(&out_buf);
     }
@@ -538,7 +568,7 @@ pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
         .flush::<FlushNoGap>(tail.spare_capacity_mut())
         .map_err(|e| anyhow!("LAME flush: {e}"))?;
     unsafe {
-        tail.set_len(tail.len() + flushed);
+        tail.set_len(flushed);
     }
     encoded.extend_from_slice(&tail);
     atomic_write_new(output, &encoded)

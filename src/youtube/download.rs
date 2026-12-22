@@ -173,9 +173,10 @@ pub async fn download_stream_with_expected(
     }
 
     let result: Result<u64> = async {
-        let mut file = tokio::fs::File::create(&tmp)
+        let file = tokio::fs::File::create(&tmp)
             .await
             .with_context(|| format!("create temp download {}", tmp.display()))?;
+        let mut file = tokio::io::BufWriter::with_capacity(64 * 1024, file);
         let mut stream = response.bytes_stream();
         let mut downloaded: u64 = 0;
         let mut last_report: u64 = 0;
@@ -219,7 +220,7 @@ pub async fn download_stream_with_expected(
         if !head_checked && !head.is_empty() {
             sniff_audio_bytes(&head)?;
         }
-        file.flush().await?;
+        tokio::io::AsyncWriteExt::flush(&mut file).await?;
         drop(file);
 
         if downloaded < 1024 {
@@ -280,26 +281,21 @@ pub async fn validate_audio(path: &Path, expected_duration: Option<f32>) -> Resu
     if len > MAX_DOWNLOAD_BYTES {
         bail!("invalid audio: file is too large ({len} bytes)");
     }
-    let head_path = path.to_path_buf();
-    let head = tokio::task::spawn_blocking(move || -> Result<[u8; 64]> {
-        let mut head = [0u8; 64];
+    let path_owned = path.to_path_buf();
+    let probe = tokio::task::spawn_blocking(move || -> Result<crate::audio::AudioProbe> {
         {
             use std::io::Read;
-            let mut f = std::fs::File::open(&head_path)
-                .with_context(|| format!("open downloaded audio {}", head_path.display()))?;
-            let _ = f.read(&mut head);
+            let mut head = [0u8; 64];
+            let mut f = std::fs::File::open(&path_owned)
+                .with_context(|| format!("open downloaded audio {}", path_owned.display()))?;
+            let n = f.read(&mut head).unwrap_or(0);
+            sniff_audio_bytes(&head[..n])?;
         }
-        Ok(head)
+        crate::audio::probe_audio(&path_owned)
+            .with_context(|| format!("invalid audio: could not decode {}", path_owned.display()))
     })
     .await
     .context("audio validation worker")??;
-    sniff_audio_bytes(&head)?;
-
-    let path_owned = path.to_path_buf();
-    let probe = tokio::task::spawn_blocking(move || crate::audio::probe_audio(&path_owned))
-        .await
-        .context("audio validation worker")?
-        .with_context(|| format!("invalid audio: could not decode {}", path.display()))?;
     if probe.truncated {
         bail!(
             "truncated audio: container {} ended early ({} packets, {} frames)",
@@ -331,6 +327,11 @@ pub async fn validate_audio(path: &Path, expected_duration: Option<f32>) -> Resu
         if actual + tolerance < expected {
             bail!("truncated audio: decoded {actual:.1}s but expected about {expected:.1}s");
         }
+        if actual > expected + tolerance {
+            bail!(
+                "invalid audio: decoded {actual:.1}s but expected about {expected:.1}s (wrong-speed or mismatched audio)"
+            );
+        }
     }
     Ok(actual)
 }
@@ -347,6 +348,18 @@ mod tests {
         assert!((duration - 2.0).abs() < 0.2, "duration was {duration}");
         let err = validate_audio(&path, Some(20.0)).await.unwrap_err();
         assert!(err.to_string().contains("truncated"), "{err}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn rejects_audio_much_longer_than_expected() {
+        let path = crate::audio::temp_path("wav");
+        crate::audio::generated_test_wav(&path, 12, 440.0).unwrap();
+        let err = validate_audio(&path, Some(5.5)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("wrong-speed or mismatched audio"),
+            "{err}"
+        );
         let _ = std::fs::remove_file(path);
     }
 

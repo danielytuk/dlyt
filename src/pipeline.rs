@@ -494,13 +494,7 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
         anyhow::bail!("playlist detected, but no entries could be extracted");
     }
     let total = playlist.entries.len();
-    let output_root = options.base.output_dir.clone();
-    let playlist_name = sanitize_filename(if playlist.title.trim().is_empty() {
-        "Playlist"
-    } else {
-        &playlist.title
-    });
-    let out_dir = output_root.join(playlist_name);
+    let out_dir = playlist_output_dir(&options.base.output_dir, &playlist.title);
     tokio::fs::create_dir_all(&out_dir).await?;
     options.base.output_dir = out_dir.clone();
     options.base.playlist_title = playlist.title.clone();
@@ -817,17 +811,35 @@ fn emit_base(options: &ProcessOptions, index: u32, total: u32, stage_percent: u3
     }
 }
 
+pub const DEFAULT_DOWNLOAD_SUBDIR: &str = "- YT Downloads -";
+
+fn default_downloads_for_home(home: &Path) -> PathBuf {
+    home.join("Downloads").join(DEFAULT_DOWNLOAD_SUBDIR)
+}
+
 pub fn downloads_dir() -> PathBuf {
     if let Ok(x) = std::env::var("DLYT_DOWNLOADS") {
-        return PathBuf::from(x);
+        let trimmed = x.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
-    if let Ok(x) = std::env::var("USERPROFILE") {
-        return PathBuf::from(x).join("Downloads");
+    if let Ok(x) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let trimmed = x.trim();
+        if !trimmed.is_empty() {
+            return default_downloads_for_home(Path::new(trimmed));
+        }
     }
-    if let Ok(x) = std::env::var("HOME") {
-        return PathBuf::from(x).join("Downloads");
-    }
-    PathBuf::from("Downloads")
+    PathBuf::from("Downloads").join(DEFAULT_DOWNLOAD_SUBDIR)
+}
+
+pub(crate) fn playlist_output_dir(base: &Path, playlist_title: &str) -> PathBuf {
+    let playlist_name = sanitize_filename(if playlist_title.trim().is_empty() {
+        "Playlist"
+    } else {
+        playlist_title
+    });
+    base.join(playlist_name)
 }
 
 fn temp_work_dir() -> PathBuf {
@@ -914,6 +926,28 @@ mod tests {
             .collect();
         assert_eq!(names, vec![".dlyt-checkpoint.json".to_string()]);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_downloads_dir_is_nested_under_home_downloads() {
+        assert_eq!(
+            default_downloads_for_home(Path::new("/home/user")),
+            PathBuf::from("/home/user/Downloads/- YT Downloads -")
+        );
+        assert_eq!(
+            PathBuf::from("Downloads").join(DEFAULT_DOWNLOAD_SUBDIR),
+            PathBuf::from("Downloads/- YT Downloads -")
+        );
+    }
+
+    #[test]
+    fn playlist_output_dir_uses_sanitized_folder_under_base() {
+        let base = Path::new("/home/user/Downloads/- YT Downloads -");
+        assert_eq!(
+            playlist_output_dir(base, "Road Trip: 2026"),
+            base.join("Road Trip_ 2026")
+        );
+        assert_eq!(playlist_output_dir(base, "   "), base.join("Playlist"));
     }
 
     #[test]

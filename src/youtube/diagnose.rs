@@ -83,6 +83,14 @@ pub fn classify_message(message: &str) -> ErrorKind {
     if s.contains("429") || s.contains("too many requests") || s.contains("rate limit") {
         return ErrorKind::RateLimited;
     }
+    if s.contains("401")
+        || s.contains("unauthorized")
+        || s.contains("api_key_required")
+        || s.contains("invalid_api_key")
+        || s.contains("revoked_api_key")
+    {
+        return ErrorKind::LoginRequired;
+    }
     if s.contains("sabr") || s.contains("server-side ad") {
         return ErrorKind::SabrOnly;
     }
@@ -149,6 +157,10 @@ mod tests {
             ErrorKind::RateLimited
         );
         assert_eq!(classify_message("Private video"), ErrorKind::Unavailable);
+        assert_eq!(
+            classify_message("HTTP 401 Unauthorized api_key_required"),
+            ErrorKind::LoginRequired
+        );
         assert_eq!(classify_message("age-restricted"), ErrorKind::AgeRestricted);
         assert_eq!(classify_message("SABR-only formats"), ErrorKind::SabrOnly);
         assert_eq!(classify_message("download cancelled"), ErrorKind::Cancelled);

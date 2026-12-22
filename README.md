@@ -36,6 +36,23 @@ cargo check --all-targets --no-default-features
 
 Run `dlyt doctor` to print the compiled features, data directory, component status, and source ladder.
 
+## Acquisition fallback
+
+DLYT tries sources in order until one returns validated, complete, full-length audio:
+
+1. Native YouTube InnerTube (`VISIONOS` → `IOS_PRODUCER`)
+2. Optional external `yt-dlp` (only with `--ytdlp` / `DLYT_YTDLP`)
+3. Configured Invidious-compatible endpoint (`DLYT_TUBEHAUS_URL`, `DLYT_INVIDIOUS_URL`, or `DLYT_SELFHOSTED_URL`)
+4. `yt-dl` (public `https://yt.gifted.co.ke` testing instance by default, or `DLYT_YTDL_URL`)
+5. TubeOffline / ivigo
+6. Invidious public instances
+7. Piped public instances
+8. Samplecut (only when `DLYT_SAMPLECUT_KEY` is set)
+9. GenDownload
+10. Opt-in music-catalog substitute (only with `--allow-catalog`)
+
+All working public mirrors are enabled by default; a failed, invalid, or timed-out source falls through to the next one. Every accepted file is decoded and checked for truncation, corruption, and wrong-speed duration before tagging. The public `yt-dl` testing instance is rate-limited to 20 requests per minute per IP and asks regular users to self-host; set `DLYT_YTDL_URL` to your own `yt-dl` server for regular use.
+
 ## Quick start
 
 ```sh
@@ -62,7 +79,7 @@ Useful download flags:
 | Flag | Effect |
 |---|---|
 | `-f, --format mp3\|flac` | Output format (default `mp3`). |
-| `-o, --output DIR` | Output directory (default `Downloads`, or `DLYT_DOWNLOADS`). |
+| `-o, --output DIR` | Output directory (default `Downloads/- YT Downloads -`, or `DLYT_DOWNLOADS`). Explicit `--output`/`DLYT_DOWNLOADS` values are used directly. |
 | `--id3-version id3v23\|id3v24` | MP3 ID3 tag version (default `id3v23`). FLAC uses Vorbis comments. |
 | `--no-metadata` | Skip Shazam/provider lookup and use the parsed YouTube title/channel. |
 | `--skip-existing` | Skip a track when its target output file already exists. |
@@ -86,7 +103,7 @@ dlyt download "https://www.youtube.com/playlist?list=PLAYLIST_ID" --playlist --r
 Playlist behavior:
 
 - Up to 4 tracks run concurrently (`--jobs 1..4`, default `1`); results keep stable playlist order.
-- Output goes to `Downloads/<Playlist>/` or `<output>/<Playlist>/`.
+- Output goes to `Downloads/- YT Downloads -/<Playlist>/` by default, or `<output>/<Playlist>/` when `-o`/`DLYT_DOWNLOADS` is set.
 - Completed tracks are recorded in `.dlyt-checkpoint.json` in that folder, or in `--checkpoint FILE`.
 - `--resume` reloads the checkpoint and skips completed tracks whose output file still exists, plus skipped tracks.
 - `--retry-failed` keeps completed/skipped entries and retries failed or pending ones.
@@ -175,7 +192,9 @@ Environment variables are optional:
 | Variable | Effect |
 |---|---|
 | `DLYT_DATA_DIR` | Data directory for `learning.json` and component caches (default `~/.dlyt`). |
-| `DLYT_DOWNLOADS` | Default download directory (default `~/Downloads`). |
+| `DLYT_DOWNLOADS` | Default download directory (default `~/Downloads/- YT Downloads -`; used directly when set). |
+| `DLYT_SAMPLECUT_KEY` | Optional free Samplecut API key (`sc_…`); when unset the Samplecut fallback is skipped. |
+| `DLYT_YTDL_URL` | Base URL for the enabled-by-default `yt-dl` fallback (default `https://yt.gifted.co.ke`; set to a self-hosted `yt-dl` instance for regular use). |
 | `DLYT_COOKIES` | Default cookie file path. |
 | `DLYT_PROXY` | Default proxy URL. |
 | `DLYT_DOWNLOAD_BUDGET_SECS` | Default per-track acquisition budget in seconds. |

@@ -568,7 +568,7 @@ async fn main() -> Result<()> {
                 "challenge_solver=embedded-QuickJS/EJS native-resilience=visitor-reroll+solver+safe-gate"
             );
             println!(
-                "source_ladder=native(VISIONOS→IOS_PRODUCER) → yt-dlp(optional) → configured-endpoint → samplecut → gendownload → tubeoffline/ivigo → invidious → piped → music-catalog(opt-in)"
+                "source_ladder=native(VISIONOS→IOS_PRODUCER) → yt-dlp(optional) → configured-endpoint → yt-dl → tubeoffline/ivigo → invidious → piped → samplecut(optional key) → gendownload → music-catalog(opt-in)"
             );
         }
     }

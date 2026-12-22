@@ -24,15 +24,26 @@ pub async fn search(client: &reqwest::Client, query: &str, limit: usize) -> Resu
     {
         out.push(meta_from_deezer_track(&item));
     }
-    // Enrich top few with track details when available.
-    for m in out.iter_mut().take(3) {
-        if let Some(id) = m
-            .provider_ids
-            .get("deezer_track_id")
-            .cloned()
-            .filter(|x| !x.is_empty())
-            && let Ok(detail) = track_details(client, &id).await
-        {
+    // Enrich the top few concurrently; details are independent per track.
+    let detail_ids: Vec<Option<String>> = out
+        .iter()
+        .take(3)
+        .map(|m| {
+            m.provider_ids
+                .get("deezer_track_id")
+                .cloned()
+                .filter(|x| !x.is_empty())
+        })
+        .collect();
+    let details = futures::future::join_all(detail_ids.into_iter().map(|id| async move {
+        match id {
+            Some(id) => track_details(client, &id).await.ok(),
+            None => None,
+        }
+    }))
+    .await;
+    for (m, detail) in out.iter_mut().take(3).zip(details) {
+        if let Some(detail) = detail {
             *m = crate::matching::merge_meta_scoped(m, &detail, true, false);
         }
     }

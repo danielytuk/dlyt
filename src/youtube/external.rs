@@ -130,6 +130,10 @@ impl AudioSource for YtDlpSource {
         "yt-dlp"
     }
 
+    fn validated_output(&self) -> bool {
+        true
+    }
+
     fn available(&self, ctx: &SourceContext) -> bool {
         ctx.options.allow_ytdlp
     }

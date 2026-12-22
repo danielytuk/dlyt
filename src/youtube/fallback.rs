@@ -3,7 +3,7 @@ use super::diagnose::{ErrorKind, classify_message};
 use super::external::YtDlpSource;
 use super::mirrors::{
     CatalogSource, EndpointSource, GenDownloadSource, InvidiousSource, PipedSource,
-    SamplecutSource, TubeOfflineSource,
+    SamplecutSource, TubeOfflineSource, YtDlSource,
 };
 use super::session;
 use crate::youtube::{AttemptReport, DownloadOptions, DownloadedAudio};
@@ -20,12 +20,33 @@ pub struct SourceContext {
     pub url: String,
     pub work_dir: PathBuf,
     pub options: DownloadOptions,
+    pub deadline: Instant,
+}
+
+impl SourceContext {
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+fn effective_budget(options: &DownloadOptions) -> Duration {
+    if options.total_budget.is_zero() {
+        Duration::from_secs(90)
+    } else {
+        options.total_budget
+    }
 }
 
 pub trait AudioSource: Send + Sync {
     fn name(&self) -> &'static str;
     fn available(&self, _ctx: &SourceContext) -> bool {
         true
+    }
+    /// True when `fetch` already runs the full audio validation gate before
+    /// returning, so the shared gate below does not have to decode the file a
+    /// second time.
+    fn validated_output(&self) -> bool {
+        false
     }
     fn fetch<'a>(&'a self, ctx: &'a SourceContext) -> BoxFuture<'a, Result<DownloadedAudio>>;
 }
@@ -35,6 +56,10 @@ pub struct NativeSource;
 impl AudioSource for NativeSource {
     fn name(&self) -> &'static str {
         "native-youtubei"
+    }
+
+    fn validated_output(&self) -> bool {
+        true
     }
 
     fn fetch<'a>(&'a self, ctx: &'a SourceContext) -> BoxFuture<'a, Result<DownloadedAudio>> {
@@ -112,8 +137,9 @@ pub(crate) fn note_instance_failure(url: &str, detail: &str) {
 }
 
 fn build_sources(ctx: &SourceContext) -> Vec<Box<dyn AudioSource>> {
-    // Consistently working sources first, unreliable public mirrors later. The
-    // catalog is last and strictly opt-in.
+    // Native first, then optional external/configured endpoints. Public mirrors
+    // follow in observed reliability order so dead or slow mirrors cannot delay
+    // a working source; the substitute catalog stays last and strictly opt-in.
     let mut sources: Vec<Box<dyn AudioSource>> = vec![Box::new(NativeSource)];
     if ctx.options.allow_ytdlp {
         sources.push(Box::new(YtDlpSource));
@@ -121,11 +147,12 @@ fn build_sources(ctx: &SourceContext) -> Vec<Box<dyn AudioSource>> {
     if EndpointSource::configured() {
         sources.push(Box::new(EndpointSource));
     }
-    sources.push(Box::new(SamplecutSource));
-    sources.push(Box::new(GenDownloadSource));
+    sources.push(Box::new(YtDlSource));
     sources.push(Box::new(TubeOfflineSource));
     sources.push(Box::new(InvidiousSource));
     sources.push(Box::new(PipedSource));
+    sources.push(Box::new(SamplecutSource));
+    sources.push(Box::new(GenDownloadSource));
     if ctx.options.allow_catalog {
         sources.push(Box::new(CatalogSource));
     }
@@ -151,6 +178,7 @@ pub async fn download_audio(
         url: url.to_string(),
         work_dir: work_dir.to_path_buf(),
         options: options.clone(),
+        deadline: Instant::now() + effective_budget(options),
     };
     let sources = build_sources(&ctx);
     run_sources(&sources, &ctx).await
@@ -160,12 +188,7 @@ async fn run_sources(
     sources: &[Box<dyn AudioSource>],
     ctx: &SourceContext,
 ) -> Result<DownloadedAudio> {
-    let budget = if ctx.options.total_budget.is_zero() {
-        Duration::from_secs(90)
-    } else {
-        ctx.options.total_budget
-    };
-    let deadline = Instant::now() + budget;
+    let deadline = ctx.deadline;
     let mut attempts: Vec<AttemptReport> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
@@ -199,28 +222,34 @@ async fn run_sources(
                 if audio.source.is_empty() {
                     audio.source = source.name().to_string();
                 }
-                // One shared validation gate for every source, native and
-                // yt-dlp included: reject truncated, corrupt or non-audio data
-                // before it can be tagged or handed to the caller.
-                match super::download::validate_audio(&audio.path, audio.duration_seconds).await {
-                    Ok(actual) => {
-                        if audio.duration_seconds.is_none() {
-                            audio.duration_seconds = Some(actual);
+                // One shared validation gate for every source: reject truncated,
+                // corrupt or non-audio data before it can be tagged or handed to
+                // the caller. Sources that already validated their output skip
+                // the redundant full decode here.
+                if !source.validated_output() || audio.duration_seconds.is_none() {
+                    match super::download::validate_audio(&audio.path, audio.duration_seconds).await
+                    {
+                        Ok(actual) => {
+                            if audio.duration_seconds.is_none() {
+                                audio.duration_seconds = Some(actual);
+                            }
                         }
-                    }
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&audio.path);
-                        let kind = classify_message(&err.to_string());
-                        let detail = format!("{:?}: {} (remedy: {})", kind, err, kind.remedy());
-                        note_failure(source.name(), &detail);
-                        errors.push(format!("{}: {detail}", source.name()));
-                        attempts.push(AttemptReport {
-                            source: source.name().to_string(),
-                            ok: false,
-                            elapsed_ms: started.elapsed().as_millis() as u64,
-                            detail,
-                        });
-                        continue;
+                        Err(err) => {
+                            let _ = std::fs::remove_file(&audio.path);
+                            let full = format!("{err:#}");
+                            let kind = classify_message(&full);
+                            let detail =
+                                format!("{:?}: {} (remedy: {})", kind, full, kind.remedy());
+                            note_failure(source.name(), &detail);
+                            errors.push(format!("{}: {detail}", source.name()));
+                            attempts.push(AttemptReport {
+                                source: source.name().to_string(),
+                                ok: false,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                                detail,
+                            });
+                            continue;
+                        }
                     }
                 }
                 note_success(source.name());
@@ -235,8 +264,9 @@ async fn run_sources(
                 return Ok(audio);
             }
             Ok(Err(err)) => {
-                let kind = classify_message(&err.to_string());
-                let detail = format!("{:?}: {} (remedy: {})", kind, err, kind.remedy());
+                let full = format!("{err:#}");
+                let kind = classify_message(&full);
+                let detail = format!("{:?}: {} (remedy: {})", kind, full, kind.remedy());
                 note_failure(source.name(), &detail);
                 errors.push(format!("{}: {detail}", source.name()));
                 attempts.push(AttemptReport {
@@ -270,4 +300,32 @@ async fn run_sources(
         "download failed; all sources exhausted\n{}",
         errors.join("\n")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn working_public_mirrors_are_enabled_by_default() {
+        let ctx = SourceContext {
+            video_id: "YcVPnX-nML4".into(),
+            url: "https://www.youtube.com/watch?v=YcVPnX-nML4".into(),
+            work_dir: std::env::temp_dir(),
+            options: DownloadOptions::default(),
+            deadline: Instant::now() + Duration::from_secs(90),
+        };
+        let names: Vec<&str> = build_sources(&ctx)
+            .iter()
+            .map(|source| source.name())
+            .collect();
+        for expected in ["yt-dl", "tubeoffline", "invidious", "piped", "gendownload"] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+        assert!(
+            names.iter().position(|name| *name == "yt-dl")
+                < names.iter().position(|name| *name == "tubeoffline"),
+            "yt-dl should run before TubeOffline: {names:?}"
+        );
+    }
 }

@@ -28,9 +28,10 @@ Native components used by Cargo include (licenses remain with their upstream pro
   self-replace, and other Cargo dependencies retain their upstream licenses
 - GPL-3.0 text shipped in LICENSE
 
-Provider metadata and artwork returned by iTunes/Apple, MusicBrainz, Cover Art
-Archive, Deezer, YouTube Music, JioSaavn, Shazam, Piped, Invidious, or other
-providers remains subject to each provider’s terms, ownership, and usage rights.
+Provider metadata, audio, and artwork returned by iTunes/Apple, MusicBrainz,
+Cover Art Archive, Deezer, YouTube Music, JioSaavn, Shazam, Piped, Invidious,
+yt-dl, or other providers remains subject to each provider’s terms, ownership,
+and usage rights.
 Provider responses are not relicensed by DLYT. Artwork embedded in output requires
 appropriate permission for the intended use.
 
