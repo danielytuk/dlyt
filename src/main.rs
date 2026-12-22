@@ -287,6 +287,7 @@ async fn main() -> Result<()> {
                         resume,
                         retry_failed,
                         checkpoint_path: checkpoint,
+                        selected_playlist: None,
                     },
                 )
                 .await?;

@@ -5,10 +5,11 @@ All notable changes to DLYT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.1.0] - 2026-05-08
 
 ### Added
 
+- Added a GUI playlist track selector so playlist downloads can be limited to chosen tracks before downloading.
 - Added `yt-dl` as an enabled-by-default remote audio fallback. It uses the public
   `https://yt.gifted.co.ke` testing instance by default and accepts a self-hosted
   base URL through `DLYT_YTDL_URL`.
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Overhauled the GUI metadata review window with clearer layout, labeled fields, candidate confidence/tier details, and separated conflict/provenance panels.
 - Changed the default download directory to `Downloads/- YT Downloads -`, with
   playlist tracks stored in `<base>/<Playlist>/`. Explicit `--output` and
   `DLYT_DOWNLOADS` paths are still used directly.
@@ -42,9 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fixed GUI metadata review accepting the first candidate's hidden metadata when a different candidate was selected; confirmed edits now preserve the selected candidate's IDs/artwork/provenance.
 - Fixed decoded audio corruption when container metadata disagreed with the
   decoder's actual sample rate or channel count, which could duplicate stereo
   channels and play converted audio at the wrong speed.
+- Tightened audio duration validation to catch sample-rate mismatches and wrong-speed downloads that were just inside the old tolerance.
 - Fixed resampler chunk and tail handling to use reusable input/output buffers
   and preserve the expected output length.
 - Hardened audio validation to reject decode failures, truncated streams, and
@@ -55,4 +59,4 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.
 - Optimized streamed writes with buffered output and reused MP3 encoder buffers.
 
-[Unreleased]: https://github.com/danielytuk/dlyt/compare/v1.0.0...HEAD
+[1.1.0]: https://github.com/danielytuk/dlyt/compare/v1.0.0...v1.1.0

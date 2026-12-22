@@ -323,13 +323,24 @@ pub async fn validate_audio(path: &Path, expected_duration: Option<f32>) -> Resu
         bail!("invalid audio: decoded duration is only {actual:.2}s");
     }
     if let Some(expected) = expected_duration.filter(|x| *x > 1.0) {
-        let tolerance = (expected * 0.10).max(5.0);
+        let tolerance = (expected * 0.04).max(3.0);
         if actual + tolerance < expected {
             bail!("truncated audio: decoded {actual:.1}s but expected about {expected:.1}s");
         }
         if actual > expected + tolerance {
             bail!(
                 "invalid audio: decoded {actual:.1}s but expected about {expected:.1}s (wrong-speed or mismatched audio)"
+            );
+        }
+        // Catch common sample-rate confusion (e.g. 48k decoded as 44.1k => ~8.8% longer)
+        // that can slip under loose tolerances for long tracks.
+        let ratio = actual / expected;
+        let wrong_rate = [(48000.0f32 / 44100.0), (44100.0f32 / 48000.0)]
+            .iter()
+            .any(|r| (ratio - r).abs() < 0.015);
+        if wrong_rate {
+            bail!(
+                "invalid audio: decoded {actual:.1}s but expected about {expected:.1}s (likely sample-rate mismatch)"
             );
         }
     }

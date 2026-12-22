@@ -478,6 +478,8 @@ pub struct PlaylistOptions {
     pub resume: bool,
     pub retry_failed: bool,
     pub checkpoint_path: Option<PathBuf>,
+    /// When provided, skip playlist discovery and use this selection (used by GUI track selection).
+    pub selected_playlist: Option<crate::youtube::Playlist>,
 }
 
 pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<PlaylistRunReport> {
@@ -489,9 +491,13 @@ pub async fn run_playlist(url: &str, mut options: PlaylistOptions) -> Result<Pla
         .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     options.base.cancellation = Some(cancellation.clone());
     emit_base(&options.base, 0, 0, 0, "Reading playlist…");
-    let playlist = youtube::list_playlist(url).await?;
+    let playlist = if let Some(selected) = options.selected_playlist.take() {
+        selected
+    } else {
+        youtube::list_playlist(url).await?
+    };
     if playlist.entries.is_empty() {
-        anyhow::bail!("playlist detected, but no entries could be extracted");
+        anyhow::bail!("no playlist tracks selected");
     }
     let total = playlist.entries.len();
     let out_dir = playlist_output_dir(&options.base.output_dir, &playlist.title);

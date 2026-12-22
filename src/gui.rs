@@ -74,9 +74,9 @@ pub fn run() -> anyhow::Result<()> {
             app.set_running(true);
             app.set_progress(0);
             app.set_status(if playlist_mode {
-                "Playlist detected. Starting…".into()
+                "Playlist detected. StartingÔÇª".into()
             } else {
-                "Video detected. Starting…".into()
+                "Video detected. StartingÔÇª".into()
             });
             let cancellation = cancellation_start.clone();
             cancellation.store(false, Ordering::Relaxed);
@@ -112,32 +112,57 @@ pub fn run() -> anyhow::Result<()> {
                     progress: Some(progress),
                     ..Default::default()
                 };
-                let result = if playlist_mode {
-                    crate::pipeline::run_playlist(
-                        &source_url,
-                        crate::pipeline::PlaylistOptions {
-                            base,
-                            jobs: 1,
-                            resume: false,
-                            retry_failed: false,
-                            checkpoint_path: None,
-                        },
-                    )
-                    .await
-                    .map(|r| {
-                        let mut msg = format!(
-                            "Saved {} · skipped {} · failed {}\n{}",
-                            r.completed,
-                            r.skipped,
-                            r.failed,
-                            r.output_dir.display()
-                        );
-                        if !r.errors.is_empty() {
-                            msg.push_str("\n\nErrors:\n");
-                            msg.push_str(&r.errors.join("\n"));
+                                let result = if playlist_mode {
+                    let weak_status = weak_done.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak_status.upgrade() {
+                            app.set_status("Reading playlist...".into());
+                            app.set_progress(0);
                         }
-                        (msg, r.outputs.len() as i32)
-                    })
+                    });
+                    match crate::youtube::list_playlist(&source_url).await {
+                        Ok(playlist) => {
+                            if playlist.entries.is_empty() {
+                                Err(anyhow::anyhow!("playlist detected, but no entries could be extracted"))
+                            } else {
+                                match select_playlist_tracks(playlist).await {
+                                    Ok(Some(selected)) => {
+                                        if selected.entries.is_empty() {
+                                            Ok(("No tracks selected.".to_string(), 0i32))
+                                        } else {
+                                            let weak_status = weak_done.clone();
+                                            let count = selected.entries.len();
+                                            let _ = slint::invoke_from_event_loop(move || {
+                                                if let Some(app) = weak_status.upgrade() {
+                                                    app.set_status(format!("Starting download for {count} selected track(s)...").into());
+                                                }
+                                            });
+                                            crate::pipeline::run_playlist(
+                                                &source_url,
+                                                crate::pipeline::PlaylistOptions {
+                                                    base,
+                                                    jobs: 1,
+                                                    resume: false,
+                                                    retry_failed: false,
+                                                    checkpoint_path: None,
+                                                    selected_playlist: Some(selected),
+                                                },
+                                            )
+                                            .await
+                                            .map(|r| {
+                                                let mut msg = format!("Saved {} - skipped {} - failed {}\n{}", r.completed, r.skipped, r.failed, r.output_dir.display());
+                                                if !r.errors.is_empty() { msg.push_str("\n\nErrors:\n"); msg.push_str(&r.errors.join("\n")); }
+                                                (msg, r.outputs.len() as i32)
+                                            })
+                                        }
+                                    }
+                                    Ok(None) => Ok(("Playlist download cancelled.".to_string(), 0i32)),
+                                    Err(e) => Err(e),
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 } else {
                     crate::pipeline::process_single_video(&source_url, base)
                         .await
@@ -254,12 +279,18 @@ pub async fn review_candidates(
     let tx = Arc::new(Mutex::new(Some(tx)));
     let candidates_for_ui = candidates.clone();
     let hints_for_ui = hints.clone();
+    let selected_meta: Arc<Mutex<crate::model::TrackMeta>> = Arc::new(Mutex::new(
+        candidates_for_ui
+            .first()
+            .map(|c| c.meta.clone())
+            .unwrap_or_default(),
+    ));
 
     slint::invoke_from_event_loop(move || {
         let app = Rc::new(ReviewWindow::new().expect("review window"));
         let labels: Vec<slint::SharedString> = candidates_for_ui
             .iter()
-            .map(|c| crate::matching::format_candidate_label(&c.meta).into())
+            .map(|c| format_candidate_label_with_score(c).into())
             .collect();
         app.set_candidates(slint::ModelRc::new(slint::VecModel::from(labels)));
         app.set_original_title(hints_for_ui.raw_title.clone().into());
@@ -270,132 +301,48 @@ pub async fn review_candidates(
             )
             .into(),
         );
-
+        app.set_selected(0);
         let chosen = candidates_for_ui
             .first()
             .map(|c| c.meta.clone())
             .unwrap_or_default();
-        fill_review(app.as_ref(), &chosen);
-        let conflicts = candidates_for_ui
-            .first()
-            .map(|c| {
-                c.score
-                    .conflicts
-                    .iter()
-                    .chain(c.score.blocking_conflicts.iter())
-                    .take(12)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            })
-            .unwrap_or_default();
-        app.set_conflicts(if conflicts.is_empty() {
-            "No conflicts reported".into()
-        } else {
-            conflicts.into()
-        });
-        let provenance = chosen
-            .provenance
-            .iter()
-            .map(|(k, v)| format!("{k}: {v}"))
-            .take(16)
-            .collect::<Vec<_>>()
-            .join("\n");
-        app.set_provenance(if provenance.is_empty() {
-            "No provenance details".into()
-        } else {
-            provenance.into()
-        });
-        app.set_artwork_available(chosen.artwork.is_some() || !chosen.artwork_url.is_empty());
+        fill_review(app.as_ref(), &chosen, candidates_for_ui.first());
 
         let app_select = app.clone();
         let candidates_select = candidates_for_ui.clone();
+        let selected_select = selected_meta.clone();
         app.on_select(move |index| {
             let i = index.clamp(0, candidates_select.len().saturating_sub(1) as i32) as usize;
             if let Some(candidate) = candidates_select.get(i) {
-                fill_review(app_select.as_ref(), &candidate.meta);
-                let conflicts = candidate
-                    .score
-                    .conflicts
-                    .iter()
-                    .chain(candidate.score.blocking_conflicts.iter())
-                    .take(12)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                app_select.set_conflicts(if conflicts.is_empty() {
-                    "No conflicts reported".into()
-                } else {
-                    conflicts.into()
-                });
-                let provenance = candidate
-                    .meta
-                    .provenance
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {v}"))
-                    .take(16)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                app_select.set_provenance(if provenance.is_empty() {
-                    "No provenance details".into()
-                } else {
-                    provenance.into()
-                });
-                app_select.set_artwork_available(
-                    candidate.meta.artwork.is_some() || !candidate.meta.artwork_url.is_empty(),
-                );
+                if let Ok(mut s) = selected_select.lock() {
+                    *s = candidate.meta.clone();
+                }
+                app_select.set_selected(i as i32);
+                fill_review(app_select.as_ref(), &candidate.meta, Some(candidate));
             }
+        });
+
+        let app_source = app.clone();
+        let selected_source = selected_meta.clone();
+        let source = crate::metadata::source_hint_candidate(&hints_for_ui);
+        app.on_source_hint(move || {
+            if let Ok(mut s) = selected_source.lock() {
+                *s = source.clone();
+            }
+            fill_review(app_source.as_ref(), &source, None);
+            app_source.set_selected(-1);
+            app_source.set_selected_details("Source hints (not a provider match)".into());
         });
 
         let app_accept = app.clone();
         let tx_accept = tx.clone();
-        let original = chosen.clone();
+        let selected_accept = selected_meta.clone();
         app.on_accept(move || {
-            let mut meta = original.clone();
-            meta.title = app_accept.get_title_field().to_string();
-            meta.artist = app_accept.get_artist_field().to_string();
-            meta.album_artist = app_accept.get_album_artist_field().to_string();
-            meta.album = app_accept.get_album_field().to_string();
-            meta.release_date = app_accept.get_release_date_field().to_string();
-            meta.year = app_accept.get_year_field().to_string();
-            meta.genre = app_accept.get_genre_field().to_string();
-            meta.track_number = app_accept.get_track_number_field().to_string();
-            meta.track_total = app_accept.get_track_total_field().to_string();
-            meta.disc_number = app_accept.get_disc_number_field().to_string();
-            meta.disc_total = app_accept.get_disc_total_field().to_string();
-            meta.composer = app_accept.get_composer_field().to_string();
-            meta.label = app_accept.get_label_field().to_string();
-            meta.copyright = app_accept.get_copyright_field().to_string();
-            meta.bpm = app_accept.get_bpm_field().to_string();
-            meta.key = app_accept.get_key_field().to_string();
-            meta.remixer = app_accept.get_remixer_field().to_string();
-            meta.isrc = app_accept.get_isrc_field().to_string();
-            meta.lyrics = app_accept.get_lyrics_field().to_string();
-            meta.source = app_accept.get_source_field().to_string();
-            let comment = app_accept.get_comment_field().to_string();
-            if !comment.trim().is_empty() {
-                meta.extra_fields.insert("comment".into(), comment);
-            }
-            let artwork_path = app_accept.get_artwork_path().to_string();
-            if artwork_path.trim() == "-" {
-                meta.artwork = None;
-                meta.artwork_url.clear();
-            } else if !artwork_path.trim().is_empty() {
-                match std::fs::read(artwork_path.trim()) {
-                    Ok(data) => {
-                        let mime_type = crate::tagging::guess_mime(&data).to_string();
-                        meta.artwork = Some(crate::model::Artwork {
-                            data,
-                            mime_type,
-                            source_url: artwork_path.clone(),
-                            provider: Some(crate::model::Provider::User),
-                        });
-                    }
-                    Err(err) => {
-                        eprintln!("artwork read failed: {err}");
-                    }
-                }
-            }
+            let mut meta = selected_accept
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            apply_review_fields(app_accept.as_ref(), &mut meta);
             send_review(&tx_accept, Some(meta));
             let _ = app_accept.hide();
         });
@@ -407,21 +354,14 @@ pub async fn review_candidates(
             send_review(&tx_cancel, first.clone());
             let _ = app_cancel.hide();
         });
-        let app_source = app.clone();
-        let source = crate::metadata::source_hint_candidate(&hints_for_ui);
-        app.on_source_hint(move || {
-            fill_review(app_source.as_ref(), &source);
-        });
 
         let _ = app.show();
-        // Keep window + callbacks alive for this modal-style review. Simple per-track review windows are released on process teardown.
         std::mem::forget(app);
     })
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     let chosen = rx.await.unwrap_or(None);
     if let Some(confirmed) = chosen.clone() {
-        // Learning is recorded after explicit confirmation in review; unreviewed auto-fill is not trained on.
         let original = candidates
             .first()
             .map(|c| c.meta.clone())
@@ -429,6 +369,72 @@ pub async fn review_candidates(
         let _ = crate::learning::record_confirmed_correction(&original, &confirmed, &hints);
     }
     Ok(chosen)
+}
+
+#[cfg(feature = "gui")]
+fn format_candidate_label_with_score(c: &crate::model::ScoredCandidate) -> String {
+    let m = &c.meta;
+    let base = crate::matching::format_candidate_label(m);
+    let pct = (c.score.match_confidence * 100.0).round().clamp(0.0, 100.0) as i32;
+    let tier = match c.score.evidence_tier {
+        crate::model::MatchTier::NoMatch => "no match",
+        crate::model::MatchTier::Weak => "weak",
+        crate::model::MatchTier::Partial => "partial",
+        crate::model::MatchTier::Confident => "confident",
+        crate::model::MatchTier::Verified => "verified",
+    };
+    format!("[{pct}% {tier}] {base}")
+}
+
+#[cfg(feature = "gui")]
+fn apply_review_fields(app: &ReviewWindow, meta: &mut crate::model::TrackMeta) {
+    meta.title = app.get_title_field().to_string();
+    meta.artist = app.get_artist_field().to_string();
+    meta.album_artist = app.get_album_artist_field().to_string();
+    meta.album = app.get_album_field().to_string();
+    meta.release_date = app.get_release_date_field().to_string();
+    meta.year = app.get_year_field().to_string();
+    meta.genre = app.get_genre_field().to_string();
+    meta.track_number = app.get_track_number_field().to_string();
+    meta.track_total = app.get_track_total_field().to_string();
+    meta.disc_number = app.get_disc_number_field().to_string();
+    meta.disc_total = app.get_disc_total_field().to_string();
+    meta.composer = app.get_composer_field().to_string();
+    meta.label = app.get_label_field().to_string();
+    meta.copyright = app.get_copyright_field().to_string();
+    meta.bpm = app.get_bpm_field().to_string();
+    meta.key = app.get_key_field().to_string();
+    meta.remixer = app.get_remixer_field().to_string();
+    meta.isrc = app.get_isrc_field().to_string();
+    meta.lyrics = app.get_lyrics_field().to_string();
+    meta.source = app.get_source_field().to_string();
+    let comment = app.get_comment_field().to_string();
+    if !comment.trim().is_empty() {
+        meta.extra_fields.insert("comment".into(), comment);
+    } else {
+        meta.extra_fields.remove("comment");
+    }
+    let artwork_path = app.get_artwork_path().to_string();
+    let artwork_path = artwork_path.trim();
+    if artwork_path == "-" {
+        meta.artwork = None;
+        meta.artwork_url.clear();
+    } else if !artwork_path.is_empty() {
+        match std::fs::read(artwork_path) {
+            Ok(data) => {
+                let mime_type = crate::tagging::guess_mime(&data).to_string();
+                meta.artwork = Some(crate::model::Artwork {
+                    data,
+                    mime_type,
+                    source_url: artwork_path.to_string(),
+                    provider: Some(crate::model::Provider::User),
+                });
+            }
+            Err(err) => {
+                eprintln!("artwork read failed: {err}");
+            }
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -444,7 +450,11 @@ fn send_review(
 }
 
 #[cfg(feature = "gui")]
-fn fill_review(app: &ReviewWindow, meta: &crate::model::TrackMeta) {
+fn fill_review(
+    app: &ReviewWindow,
+    meta: &crate::model::TrackMeta,
+    scored: Option<&crate::model::ScoredCandidate>,
+) {
     app.set_title_field(meta.title.clone().into());
     app.set_artist_field(meta.artist.clone().into());
     app.set_album_artist_field(meta.album_artist.clone().into());
@@ -465,4 +475,165 @@ fn fill_review(app: &ReviewWindow, meta: &crate::model::TrackMeta) {
     app.set_isrc_field(meta.isrc.clone().into());
     app.set_lyrics_field(meta.lyrics.clone().into());
     app.set_source_field(meta.source.clone().into());
+    app.set_comment_field(
+        meta.extra_fields
+            .get("comment")
+            .cloned()
+            .unwrap_or_default()
+            .into(),
+    );
+    app.set_artwork_path("".into());
+    app.set_artwork_available(meta.artwork.is_some() || !meta.artwork_url.is_empty());
+    let conflicts = scored
+        .map(|c| {
+            c.score
+                .conflicts
+                .iter()
+                .chain(c.score.blocking_conflicts.iter())
+                .take(16)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    app.set_conflicts(if conflicts.is_empty() {
+        "No conflicts reported.".into()
+    } else {
+        conflicts.into()
+    });
+    let provenance = meta
+        .provenance
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .take(20)
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.set_provenance(if provenance.is_empty() {
+        "No provenance details.".into()
+    } else {
+        provenance.into()
+    });
+    let details = if let Some(c) = scored {
+        format!(
+            "{} | confidence {:.0}% | {} | provider {}",
+            meta.provider().name(),
+            c.score.match_confidence * 100.0,
+            match c.score.evidence_tier {
+                crate::model::MatchTier::NoMatch => "no match",
+                crate::model::MatchTier::Weak => "weak",
+                crate::model::MatchTier::Partial => "partial",
+                crate::model::MatchTier::Confident => "confident",
+                crate::model::MatchTier::Verified => "verified",
+            },
+            meta.source
+        )
+    } else {
+        format!("{} | source hints", meta.source)
+    };
+    app.set_selected_details(details.into());
+}
+
+#[cfg(feature = "gui")]
+pub async fn select_playlist_tracks(
+    playlist: crate::youtube::Playlist,
+) -> anyhow::Result<Option<crate::youtube::Playlist>> {
+    use slint::Model;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    if playlist.entries.is_empty() {
+        return Ok(Some(playlist));
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<crate::youtube::Playlist>>();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let entries = playlist.entries.clone();
+    let title = playlist.title.clone();
+    let total = entries.len();
+
+    slint::invoke_from_event_loop(move || {
+        let app = Rc::new(PlaylistWindow::new().expect("playlist window"));
+        app.set_playlist_title(title.clone().into());
+        app.set_summary(
+            format!("{total} tracks found. Uncheck any tracks you don't want, then download.")
+                .into(),
+        );
+        let items: Vec<PlaylistItem> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| PlaylistItem {
+                index: (i as i32) + 1,
+                title: if e.title.trim().is_empty() {
+                    format!("Track {}", i + 1)
+                } else {
+                    e.title.clone()
+                }
+                .into(),
+                subtitle: e.url.clone().into(),
+                selected: true,
+            })
+            .collect();
+        let model = Rc::new(slint::VecModel::from(items));
+        app.set_items(slint::ModelRc::from(model.clone()));
+
+        let model_toggle = model.clone();
+        app.on_toggle(move |idx, checked| {
+            let i = idx.max(0) as usize;
+            if let Some(mut row) = model_toggle.row_data(i) {
+                row.selected = checked;
+                model_toggle.set_row_data(i, row);
+            }
+        });
+        let model_all = model.clone();
+        app.on_select_all(move || {
+            for i in 0..total {
+                if let Some(mut row) = model_all.row_data(i) {
+                    row.selected = true;
+                    model_all.set_row_data(i, row);
+                }
+            }
+        });
+        let model_none = model.clone();
+        app.on_select_none(move || {
+            for i in 0..total {
+                if let Some(mut row) = model_none.row_data(i) {
+                    row.selected = false;
+                    model_none.set_row_data(i, row);
+                }
+            }
+        });
+
+        let app_accept = app.clone();
+        let tx_accept = tx.clone();
+        let entries_accept = entries.clone();
+        let model_accept = model.clone();
+        let title_accept = title.clone();
+        app.on_accept(move || {
+            let mut selected = Vec::new();
+            for (i, entry) in entries_accept.iter().enumerate() {
+                let checked = model_accept.row_data(i).map(|r| r.selected).unwrap_or(true);
+                if checked {
+                    selected.push(entry.clone());
+                }
+            }
+            if let Some(tx) = tx_accept.lock().ok().and_then(|mut x| x.take()) {
+                let _ = tx.send(Some(crate::youtube::Playlist {
+                    title: title_accept.clone(),
+                    entries: selected,
+                }));
+            }
+            let _ = app_accept.hide();
+        });
+        let app_cancel = app.clone();
+        let tx_cancel = tx.clone();
+        app.on_cancel(move || {
+            if let Some(tx) = tx_cancel.lock().ok().and_then(|mut x| x.take()) {
+                let _ = tx.send(None);
+            }
+            let _ = app_cancel.hide();
+        });
+        let _ = app.show();
+        std::mem::forget(app);
+    })
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    Ok(rx.await.unwrap_or(None))
 }

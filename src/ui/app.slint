@@ -1,10 +1,12 @@
-import { Button, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
+﻿import { Button, LineEdit, ProgressIndicator, ScrollView, CheckBox } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
     title: "DLYT";
     icon: @image-url("../../icon.ico");
-    width: 560px;
-    height: 240px;
+    preferred-width: 560px;
+    min-width: 480px;
+    preferred-height: 260px;
+    min-height: 220px;
     background: #121623;
 
     in-out property <string> url: "";
@@ -24,11 +26,11 @@ export component AppWindow inherits Window {
         spacing: 12px;
 
         Text { text: "DLYT"; font-size: 24px; font-weight: 700; color: #E7EAF0; }
-        Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; }
+        Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; wrap: word-wrap; }
 
         LineEdit {
             text <=> url;
-            placeholder-text: "Paste YouTube video or playlist link here…";
+            placeholder-text: "Paste YouTube video or playlist link here...";
             enabled: !root.running && !root.playlist-prompt;
             accepted => { root.start-download(); }
             edited(text) => { root.url-edited(text); }
@@ -37,9 +39,11 @@ export component AppWindow inherits Window {
         if root.playlist-prompt: Rectangle {
             background: #1B2030;
             border-radius: 8px;
+            border-width: 1px;
+            border-color: #2D3650;
             VerticalLayout {
-                padding: 10px;
-                spacing: 8px;
+                padding: 12px;
+                spacing: 10px;
                 Text {
                     text: "Playlist detected. Download the current track or the whole playlist?";
                     color: #E7EAF0;
@@ -48,7 +52,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    Button { text: "Current track"; clicked => { root.playlist-choice(0); } }
+                    Button { text: "Current track"; primary: true; clicked => { root.playlist-choice(0); } }
                     Button { text: "Whole playlist"; clicked => { root.playlist-choice(1); } }
                     Button { text: "Cancel"; clicked => { root.playlist-choice(2); } }
                 }
@@ -69,16 +73,110 @@ export component AppWindow inherits Window {
             progress: root.progress / 100;
         }
 
-        ScrollView { vertical-stretch: 1;
+        ScrollView { vertical-stretch: 1; min-height: 40px;
             Text { text: root.status; color: #AAB1C3; wrap: word-wrap; }
+        }
+    }
+}
+
+export struct PlaylistItem {
+    index: int,
+    title: string,
+    subtitle: string,
+    selected: bool,
+}
+
+export component PlaylistWindow inherits Window {
+    title: "DLYT — Select Playlist Tracks";
+    preferred-width: 760px;
+    min-width: 560px;
+    preferred-height: 620px;
+    min-height: 420px;
+    background: #121623;
+
+    in property <string> playlist-title: "Playlist";
+    in property <string> summary: "";
+    in-out property <[PlaylistItem]> items: [];
+
+    callback toggle(int, bool);
+    callback select-all();
+    callback select-none();
+    callback accept();
+    callback cancel();
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text { text: "Select tracks to download"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
+        Text { text: root.playlist-title; color: #D4D9E6; font-size: 14px; wrap: word-wrap; }
+        Text { text: root.summary; color: #AAB1C3; wrap: word-wrap; }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Button { text: "Select all"; clicked => { root.select-all(); } }
+            Button { text: "Select none"; clicked => { root.select-none(); } }
+        }
+
+        Rectangle {
+            vertical-stretch: 1;
+            background: #171C2A;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #2A3145;
+            ScrollView {
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 4px;
+                    for item[i] in root.items: Rectangle {
+                        background: item.selected ? #1E2A3D : transparent;
+                        border-radius: 6px;
+                        HorizontalLayout {
+                            padding: 8px;
+                            spacing: 10px;
+                            CheckBox {
+                                checked: item.selected;
+                                toggled => { root.toggle(i, self.checked); }
+                            }
+                            Text {
+                                text: item.index + ".";
+                                width: 42px;
+                                color: #8F98AD;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: 2px;
+                                Text { text: item.title; color: #E7EAF0; wrap: word-wrap; }
+                                if item.subtitle != "": Text {
+                                    text: item.subtitle;
+                                    color: #9AA3B8;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Cancel"; clicked => { root.cancel(); } }
+            Button { text: "Download selected"; primary: true; clicked => { root.accept(); } }
         }
     }
 }
 
 export component ReviewWindow inherits Window {
     title: "DLYT — Review Metadata";
-    width: 720px;
-    height: 560px;
+    preferred-width: 980px;
+    min-width: 820px;
+    preferred-height: 760px;
+    min-height: 620px;
     background: #121623;
 
     in property <[string]> candidates;
@@ -87,6 +185,7 @@ export component ReviewWindow inherits Window {
     in property <string> conflicts;
     in property <string> provenance;
     in property <bool> artwork-available;
+    in property <string> selected-details: "";
     in-out property <string> artwork-path: "";
     in-out property <int> selected: 0;
 
@@ -117,46 +216,149 @@ export component ReviewWindow inherits Window {
     callback cancel();
     callback source-hint();
 
-    VerticalLayout { padding: 14px; spacing: 8px;
-        Text { text: "Review Metadata"; font-size: 20px; font-weight: 700; color: #E7EAF0; }
-        Text { text: "Original: " + root.original-title; color: #AAB1C3; wrap: word-wrap; }
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+
+        Text { text: "Review Metadata"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
+        Text { text: "Source: " + root.original-title; color: #AAB1C3; wrap: word-wrap; }
         Text { text: "Parsed: " + root.original-parsed; color: #AAB1C3; wrap: word-wrap; }
 
-        HorizontalLayout { spacing: 12px;
-            ScrollView { width: 280px;
-                VerticalLayout { spacing: 4px;
-                    for candidate[index] in root.candidates : Button { text: candidate; clicked => { root.select(index); } }
-                    Button { text: "Use source hints"; clicked => { root.source-hint(); } }
+        HorizontalLayout {
+            spacing: 14px;
+            vertical-stretch: 1;
+
+            Rectangle {
+                width: 320px;
+                background: #171C2A;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2A3145;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    Text { text: "Candidates"; color: #E7EAF0; font-weight: 600; }
+                    Text { text: "Pick the correct match, then adjust fields if needed."; color: #98A2B7; font-size: 11px; wrap: word-wrap; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 6px;
+                            for candidate[index] in root.candidates : Button {
+                                text: candidate;
+                                primary: index == root.selected;
+                                clicked => { root.selected = index; root.select(index); }
+                            }
+                            Button { text: "Use source hints (no provider match)"; clicked => { root.source-hint(); } }
+                        }
+                    }
                 }
             }
-            ScrollView { horizontal-stretch: 1;
-                VerticalLayout { spacing: 5px;
-                    LineEdit { text <=> root.title-field; placeholder-text: "Title"; }
-                    LineEdit { text <=> root.artist-field; placeholder-text: "Artist"; }
-                    LineEdit { text <=> root.album-artist-field; placeholder-text: "Album artist"; }
-                    LineEdit { text <=> root.album-field; placeholder-text: "Album"; }
-                    LineEdit { text <=> root.release-date-field; placeholder-text: "Release date"; }
-                    LineEdit { text <=> root.year-field; placeholder-text: "Year"; }
-                    LineEdit { text <=> root.genre-field; placeholder-text: "Genre"; }
-                    HorizontalLayout { LineEdit { text <=> root.track-number-field; placeholder-text: "Track"; } LineEdit { text <=> root.track-total-field; placeholder-text: "Total"; } }
-                    HorizontalLayout { LineEdit { text <=> root.disc-number-field; placeholder-text: "Disc"; } LineEdit { text <=> root.disc-total-field; placeholder-text: "Disc total"; } }
-                    LineEdit { text <=> root.composer-field; placeholder-text: "Composer"; }
-                    LineEdit { text <=> root.label-field; placeholder-text: "Label"; }
-                    LineEdit { text <=> root.copyright-field; placeholder-text: "Copyright"; }
-                    HorizontalLayout { LineEdit { text <=> root.bpm-field; placeholder-text: "BPM"; } LineEdit { text <=> root.key-field; placeholder-text: "Key"; } }
-                    LineEdit { text <=> root.remixer-field; placeholder-text: "Remixer"; }
-                    LineEdit { text <=> root.isrc-field; placeholder-text: "ISRC"; }
-                    LineEdit { text <=> root.lyrics-field; placeholder-text: "Lyrics"; }
-                    LineEdit { text <=> root.source-field; placeholder-text: "Source"; }
-                    LineEdit { text <=> root.comment-field; placeholder-text: "Extra comment"; }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #171C2A;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2A3145;
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+                    Text { text: "Metadata fields"; color: #E7EAF0; font-weight: 600; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            spacing: 8px;
+                            padding-right: 6px;
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Title"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.title-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Artist"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.artist-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Album"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.album-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Album artist"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.album-artist-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Release date"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.release-date-field; placeholder-text: "YYYY-MM-DD"; } }
+                                VerticalLayout { width: 120px; spacing: 2px; Text { text: "Year"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.year-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Genre"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.genre-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { width: 100px; spacing: 2px; Text { text: "Track #"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.track-number-field; } }
+                                VerticalLayout { width: 100px; spacing: 2px; Text { text: "Track total"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.track-total-field; } }
+                                VerticalLayout { width: 100px; spacing: 2px; Text { text: "Disc #"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.disc-number-field; } }
+                                VerticalLayout { width: 100px; spacing: 2px; Text { text: "Disc total"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.disc-total-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "ISRC"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.isrc-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Composer"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.composer-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Label"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.label-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Copyright"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.copyright-field; } }
+                                VerticalLayout { width: 100px; spacing: 2px; Text { text: "BPM"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.bpm-field; } }
+                                VerticalLayout { width: 120px; spacing: 2px; Text { text: "Key"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.key-field; } }
+                            }
+                            HorizontalLayout { spacing: 8px;
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Remixer"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.remixer-field; } }
+                                VerticalLayout { horizontal-stretch: 1; spacing: 2px; Text { text: "Source URL / ID"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.source-field; } }
+                            }
+                            VerticalLayout { spacing: 2px; Text { text: "Lyrics"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.lyrics-field; placeholder-text: "Leave as-is or paste lyrics"; } }
+                            VerticalLayout { spacing: 2px; Text { text: "Comment"; color: #98A2B7; font-size: 11px; } LineEdit { text <=> root.comment-field; } }
+                        }
+                    }
                 }
             }
         }
 
-        LineEdit { text <=> root.artwork-path; placeholder-text: "Optional artwork image path; '-' clears"; }
-        Text { text: root.artwork-available ? "Artwork available" : "No artwork"; color: #AAB1C3; }
-        Text { text: root.conflicts; color: #AAB1C3; wrap: word-wrap; }
-        Text { text: root.provenance; color: #AAB1C3; wrap: word-wrap; }
-        HorizontalLayout { Button { text: "Cancel (keep first)"; clicked => { root.cancel(); } } Button { text: "Use Selection"; clicked => { root.accept(); } } }
+        Rectangle {
+            background: #171C2A;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: #2A3145;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text { text: root.artwork-available ? "Artwork: available" : "Artwork: none"; color: #AAB1C3; vertical-alignment: center; }
+                    LineEdit { horizontal-stretch: 1; text <=> root.artwork-path; placeholder-text: "Optional artwork image path (leave blank to keep, '-' to clear)"; }
+                }
+                Text { text: "Selection: " + root.selected-details; color: #98A2B7; wrap: word-wrap; font-size: 11px; }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            height: 110px;
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #171C2A;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2A3145;
+                VerticalLayout { padding: 8px; spacing: 4px;
+                    Text { text: "Conflicts"; color: #E7EAF0; font-size: 12px; font-weight: 600; }
+                    ScrollView { vertical-stretch: 1; Text { text: root.conflicts; color: #C8CEDC; wrap: word-wrap; font-size: 11px; } }
+                }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #171C2A;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: #2A3145;
+                VerticalLayout { padding: 8px; spacing: 4px;
+                    Text { text: "Provenance"; color: #E7EAF0; font-size: 12px; font-weight: 600; }
+                    ScrollView { vertical-stretch: 1; Text { text: root.provenance; color: #C8CEDC; wrap: word-wrap; font-size: 11px; } }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Button { text: "Cancel (keep recommended)"; clicked => { root.cancel(); } }
+            Button { text: "Use selection"; primary: true; clicked => { root.accept(); } }
+        }
     }
 }
