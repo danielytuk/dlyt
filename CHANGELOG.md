@@ -5,6 +5,21 @@ All notable changes to DLYT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-22
+
+### Added
+
+- Added automatic update checking in the GUI. DLYT now checks GitHub releases on startup and, when a newer version exists, shows a non-intrusive banner in the main window with "Update now" and "Later" actions. Choosing "Update now" downloads the matching release binary, verifies its SHA-256 checksum against `SHA256SUMS`, replaces the app, and restarts it. The existing `dlyt update` CLI command remains available, and the check can be disabled with `DLYT_DISABLE_UPDATER`.
+
+### Changed
+
+- Redesigned the GUI metadata review window to be cleaner and more compact: candidates are now full-width rows with colour-coded confidence badges (grey for no match, amber for weak, blue for partial, green for confident, teal for verified), and metadata fields use slim aligned inputs that no longer overlap or overflow the window.
+- Slightly compacted the playlist track selector window.
+
+### Fixed
+
+- Fixed the metadata review fields overflowing the window and overlapping each other at smaller window sizes.
+
 ## [1.1.0] - 2026-05-08
 
 ### Added
@@ -59,4 +74,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.
 - Optimized streamed writes with buffered output and reused MP3 encoder buffers.
 
+[1.2.0]: https://github.com/danielytuk/dlyt/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/danielytuk/dlyt/compare/v1.0.0...v1.1.0

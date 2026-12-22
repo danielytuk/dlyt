@@ -11,12 +11,24 @@ pub fn run() -> anyhow::Result<()> {
     use crate::model::{Id3Version, OutputFormat};
     use std::rc::Rc;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
-    let instance = single_instance::SingleInstance::new("DLYT_SINGLE_INSTANCE")
+    let mut instance = single_instance::SingleInstance::new("DLYT_SINGLE_INSTANCE")
         .map_err(|e| anyhow::anyhow!("single instance: {e}"))?;
+    if !instance.is_single() {
+        // A just-updated instance may still be exiting; give it a moment
+        // before deciding another copy is already running.
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            instance = single_instance::SingleInstance::new("DLYT_SINGLE_INSTANCE")
+                .map_err(|e| anyhow::anyhow!("single instance: {e}"))?;
+            if instance.is_single() {
+                break;
+            }
+        }
+    }
     if !instance.is_single() {
         eprintln!("DLYT is already running.");
         return Ok(());
@@ -24,6 +36,33 @@ pub fn run() -> anyhow::Result<()> {
     let rt = tokio::runtime::Handle::current();
     let app = AppWindow::new()?;
     let cancellation = Arc::new(AtomicBool::new(false));
+
+    // Check GitHub releases in the background and offer an update in the
+    // main window when a newer version exists. Failures are silent.
+    let pending_update: Arc<Mutex<Option<crate::updater::UpdateInfo>>> = Arc::new(Mutex::new(None));
+    {
+        let weak_update = app.as_weak();
+        let pending_update_check = pending_update.clone();
+        rt.spawn(async move {
+            if let Ok(info) = crate::updater::check_for_update(None, None).await
+                && info.update_available
+            {
+                let text = format!(
+                    "A newer version of DLYT is available (v{}). You're using v{}. Update now to get the latest fixes.",
+                    info.latest_version, info.current_version
+                );
+                if let Ok(mut slot) = pending_update_check.lock() {
+                    *slot = Some(info);
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_update.upgrade() {
+                        app.set_update_available(true);
+                        app.set_update_text(text.into());
+                    }
+                });
+            }
+        });
+    }
 
     let start_download = {
         let weak = app.as_weak();
@@ -237,6 +276,48 @@ pub fn run() -> anyhow::Result<()> {
     app.on_cancel(move || {
         cancellation_cancel.store(true, Ordering::Relaxed);
     });
+
+    let pending_update_now = pending_update.clone();
+    let weak_update_now = app.as_weak();
+    app.on_update_now(move || {
+        let Some(info) = pending_update_now
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        else {
+            return;
+        };
+        let Some(app) = weak_update_now.upgrade() else {
+            return;
+        };
+        app.set_update_available(false);
+        app.set_progress(0);
+        app.set_status("Downloading update...".into());
+        let weak_done = weak_update_now.clone();
+        rt.spawn(async move {
+            // On success install_update replaces this executable and
+            // restarts the process, so this only returns after a failure.
+            if let Err(err) = crate::updater::install_update(info).await {
+                let msg = format!("{err:#}");
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak_done.upgrade() {
+                        app.set_status(
+                            format!("Update failed: {msg}\nYour current version is unchanged.")
+                                .into(),
+                        );
+                    }
+                });
+            }
+        });
+    });
+
+    let weak_update_dismiss = app.as_weak();
+    app.on_update_dismiss(move || {
+        if let Some(app) = weak_update_dismiss.upgrade() {
+            app.set_update_available(false);
+        }
+    });
+
     tokio::task::block_in_place(|| app.run())?;
     Ok(())
 }
@@ -288,10 +369,7 @@ pub async fn review_candidates(
 
     slint::invoke_from_event_loop(move || {
         let app = Rc::new(ReviewWindow::new().expect("review window"));
-        let labels: Vec<slint::SharedString> = candidates_for_ui
-            .iter()
-            .map(|c| format_candidate_label_with_score(c).into())
-            .collect();
+        let labels: Vec<CandidateItem> = candidates_for_ui.iter().map(candidate_item).collect();
         app.set_candidates(slint::ModelRc::new(slint::VecModel::from(labels)));
         app.set_original_title(hints_for_ui.raw_title.clone().into());
         app.set_original_parsed(
@@ -372,18 +450,22 @@ pub async fn review_candidates(
 }
 
 #[cfg(feature = "gui")]
-fn format_candidate_label_with_score(c: &crate::model::ScoredCandidate) -> String {
+fn candidate_item(c: &crate::model::ScoredCandidate) -> CandidateItem {
     let m = &c.meta;
     let base = crate::matching::format_candidate_label(m);
     let pct = (c.score.match_confidence * 100.0).round().clamp(0.0, 100.0) as i32;
-    let tier = match c.score.evidence_tier {
-        crate::model::MatchTier::NoMatch => "no match",
-        crate::model::MatchTier::Weak => "weak",
-        crate::model::MatchTier::Partial => "partial",
-        crate::model::MatchTier::Confident => "confident",
-        crate::model::MatchTier::Verified => "verified",
+    let (tier_name, tier) = match c.score.evidence_tier {
+        crate::model::MatchTier::NoMatch => ("no match", 0),
+        crate::model::MatchTier::Weak => ("weak", 1),
+        crate::model::MatchTier::Partial => ("partial", 2),
+        crate::model::MatchTier::Confident => ("confident", 3),
+        crate::model::MatchTier::Verified => ("verified", 4),
     };
-    format!("[{pct}% {tier}] {base}")
+    CandidateItem {
+        label: base.into(),
+        badge: format!("[{pct}% {tier_name}]").into(),
+        tier,
+    }
 }
 
 #[cfg(feature = "gui")]
