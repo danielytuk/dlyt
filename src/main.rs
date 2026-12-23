@@ -616,10 +616,9 @@ async fn convert_local(
     let safe =
         matching::sanitize_filename(path.file_stem().and_then(|x| x.to_str()).unwrap_or("audio"));
     let decode_path = path.to_path_buf();
-    let decoded =
-        tokio::task::spawn_blocking(move || audio::decode_to_44k_stereo_detailed(&decode_path))
-            .await
-            .map_err(|e| anyhow::anyhow!("audio decode worker: {e}"))??;
+    let native = tokio::task::spawn_blocking(move || audio::decode_native_audio(&decode_path))
+        .await
+        .map_err(|e| anyhow::anyhow!("audio decode worker: {e}"))??;
     let mut meta = model::TrackMeta::new(model::Provider::Unknown);
     meta.title = safe.clone();
     meta.source_url = path.display().to_string();
@@ -629,12 +628,13 @@ async fn convert_local(
             raw_title: safe.clone(),
             parsed_title: safe.clone(),
             source_type: "local".into(),
-            duration_seconds: Some(decoded.duration_seconds()),
+            duration_seconds: Some(native.duration_seconds()),
             source_url: meta.source_url.clone(),
             ..Default::default()
         };
         let engine = metadata::MetadataEngine::new(providers::http_client()?);
-        let result = engine.identify(hints, &decoded.samples).await;
+        let samples_44k = native.to_44k_stereo_cow()?;
+        let result = engine.identify(hints, &samples_44k).await;
         if let Some(m) = result.chosen {
             meta = m;
             meta.source_url = path.display().to_string();
@@ -654,9 +654,18 @@ async fn convert_local(
     ));
     let render_tmp_worker = render_tmp.clone();
     let output_path_worker = output_path.clone();
+    let source_for_render = path.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<()> {
         let result = (|| -> Result<()> {
-            audio::encode_audio(&decoded.samples, &render_tmp_worker, format)?;
+            audio::encode_audio_from_source(
+                &source_for_render,
+                &native.samples,
+                native.channels,
+                native.sample_rate,
+                native.bits_per_sample,
+                &render_tmp_worker,
+                format,
+            )?;
             tagging::write_tags(&render_tmp_worker, &meta, format, id3_version)?;
             std::fs::rename(&render_tmp_worker, &output_path_worker)?;
             Ok(())

@@ -5,6 +5,24 @@ All notable changes to DLYT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-23
+
+### Added
+
+- Added an MP3/FLAC format selector, a Clear button for the URL field, and an "Open downloads folder" button to the GUI main window.
+- Added a live selected-track count to the playlist selector, and double-click-to-accept on review candidates.
+- Refreshed the GUI with a gradient equalizer header tile, animated working indicator and progress bar, hover/press animation on candidate rows, and focus glow on metadata fields, keeping the dark theme.
+
+### Changed
+
+- All GUI windows are now fixed-size: they can no longer be resized or maximised (the maximise button is disabled).
+- Playlist and review windows keep their previous default sizes; the main window is slightly taller to fit the update banner and playlist prompt at its fixed size.
+
+### Fixed
+
+- Audio is no longer tampered with in conversion. Downloads are decoded once at their native sample rate and channel count (previously everything was forced to 44.1 kHz stereo, clamped to [-1, 1], zero-padded and re-encoded at 128 kbps). When the downloaded audio already matches the requested MP3/FLAC format it is copied byte-for-byte and only tags are rewritten; otherwise MP3 is encoded as float PCM at 320 kbps best-quality settings and FLAC losslessly at the native rate/channels/bit depth, with no level change.
+- Remixes (and other identity versions such as live, acoustic or sped-up versions) explicitly declared in the source title are no longer silently matched and saved as the original recording. Such candidates now carry a blocking version conflict below the auto-fill threshold so they require review, provider searches keep the version in the query, the remixer is credited from the source title, and unreviewed outputs preserve the source version suffix (e.g. "(DJ X Remix)") instead of dropping it.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
@@ -74,5 +92,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.
 - Optimized streamed writes with buffered output and reused MP3 encoder buffers.
 
+[1.3.0]: https://github.com/danielytuk/dlyt/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/danielytuk/dlyt/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/danielytuk/dlyt/compare/v1.0.0...v1.1.0

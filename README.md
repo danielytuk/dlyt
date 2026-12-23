@@ -179,8 +179,9 @@ Review mode (`--review`, or the GUI when confirmation is needed) shows ranked ca
 
 - Filenames use `Artist - Title` with invalid characters sanitized; collisions get `(2)`, `(3)`, and so on.
 - Playlist tracks add a zero-padded index prefix such as `01 Artist - Title`, using at least two digits or the width of the playlist total.
-- MP3 output is stereo 44.1 kHz LAME MP3 with ID3v2.3 or ID3v2.4 tags.
-- FLAC output is stereo 44.1 kHz 16-bit FLAC with Vorbis comments and embedded artwork.
+- Audio is never level-altered: samples are decoded once at their native sample rate and channel count, with no clamping, normalising or volume change. When the downloaded audio already matches the requested format it is copied byte-for-byte (only tags are rewritten); otherwise it is encoded from those native samples.
+- MP3 output is 320 kbps LAME MP3 (native sample rate, mono or stereo as downloaded) with ID3v2.3 or ID3v2.4 tags.
+- FLAC output is lossless FLAC at the native sample rate and channel count (24-bit when the source is 24-bit or deeper, otherwise 16-bit) with Vorbis comments and embedded artwork.
 - Source URLs, provider IDs, extra supported fields, artwork, and lyrics are preserved where provided.
 - Rendering writes to a temporary file in the output directory and atomically renames it into place, so a failed tag/encode step does not leave a falsely completed output.
 - Checkpoint saves use unique temporary files and atomic rename; the playlist serializes writes so concurrent tracks do not corrupt `.dlyt-checkpoint.json`.

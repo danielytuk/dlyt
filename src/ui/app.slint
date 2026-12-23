@@ -1,12 +1,16 @@
-﻿import { Button, LineEdit, ProgressIndicator, ScrollView, CheckBox } from "std-widgets.slint";
+﻿import { Button, LineEdit, ScrollView, CheckBox } from "std-widgets.slint";
 
 export component AppWindow inherits Window {
     title: "DLYT";
     icon: @image-url("../../icon.ico");
+    // Fixed-size window: equal min/max/preferred constraints make Slint's
+    // winit backend treat the window as non-resizable (no maximise button).
     preferred-width: 560px;
-    min-width: 480px;
-    preferred-height: 340px;
-    min-height: 280px;
+    min-width: 560px;
+    max-width: 560px;
+    preferred-height: 400px;
+    min-height: 400px;
+    max-height: 400px;
     background: #121623;
 
     in-out property <string> url: "";
@@ -15,8 +19,11 @@ export component AppWindow inherits Window {
     in-out property <bool> running: false;
     in-out property <bool> busy: false;
     in-out property <bool> playlist-prompt: false;
+    in-out property <bool> format-flac: false;
     in property <bool> update-available: false;
     in property <string> update-text: "";
+    in-out property <bool> eq-high: false;
+    in-out property <bool> shimmer: false;
 
     callback start-download();
     callback cancel();
@@ -24,22 +31,93 @@ export component AppWindow inherits Window {
     callback playlist-choice(int);
     callback update-now();
     callback update-dismiss();
+    callback open-downloads();
+
+    Timer {
+        interval: 460ms;
+        running: true;
+        triggered => { root.eq-high = !root.eq-high; }
+    }
+    Timer {
+        interval: 920ms;
+        running: root.running && root.progress <= 0;
+        triggered => { root.shimmer = !root.shimmer; }
+    }
 
     VerticalLayout {
         padding: 18px;
         spacing: 12px;
 
-        Text { text: "DLYT"; font-size: 24px; font-weight: 700; color: #E7EAF0; }
-        Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 12px;
+            Rectangle {
+                width: 48px;
+                height: 48px;
+                border-radius: 13px;
+                background: @linear-gradient(135deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
+                Rectangle {
+                    width: 4px;
+                    x: 12px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: #FFFFFF;
+                    height: root.eq-high ? 20px : 10px;
+                    animate height { duration: 300ms; easing: ease-in-out; }
+                }
+                Rectangle {
+                    width: 4px;
+                    x: 19px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: #FFFFFF;
+                    height: root.eq-high ? 12px : 19px;
+                    animate height { duration: 300ms; easing: ease-in-out; }
+                }
+                Rectangle {
+                    width: 4px;
+                    x: 26px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: #FFFFFF;
+                    height: root.eq-high ? 24px : 8px;
+                    animate height { duration: 300ms; easing: ease-in-out; }
+                }
+                Rectangle {
+                    width: 4px;
+                    x: 33px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 2px;
+                    background: #FFFFFF;
+                    height: root.eq-high ? 14px : 17px;
+                    animate height { duration: 300ms; easing: ease-in-out; }
+                }
+            }
+            VerticalLayout {
+                spacing: 2px;
+                Text { text: "DLYT"; font-size: 24px; font-weight: 700; color: #E7EAF0; }
+                Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; wrap: word-wrap; }
+            }
+            Rectangle { horizontal-stretch: 1; background: transparent; }
+            Text {
+                text: root.running ? "\u{25CF} working" : "\u{25CB} ready";
+                color: root.running ? #2BD9A9 : #8F98AD;
+                font-size: 11px;
+                height: 48px;
+                vertical-alignment: center;
+                opacity: root.running ? (root.eq-high ? 1.0 : 0.55) : 1.0;
+                animate color { duration: 200ms; }
+                animate opacity { duration: 300ms; }
+            }
+        }
 
         if root.update-available: Rectangle {
-            background: #1B2A3D;
-            border-radius: 8px;
+            background: @linear-gradient(120deg, #1E2E49 0%, #14313F 100%);
+            border-radius: 10px;
             border-width: 1px;
-            border-color: #2D4A66;
+            border-color: #35648C;
             VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
+                padding: 10px;
+                spacing: 8px;
                 Text {
                     text: root.update-text;
                     color: #E7EAF0;
@@ -54,22 +132,53 @@ export component AppWindow inherits Window {
             }
         }
 
-        LineEdit {
-            text <=> url;
-            placeholder-text: "Paste YouTube video or playlist link here...";
-            enabled: !root.running && !root.playlist-prompt;
-            accepted => { root.start-download(); }
-            edited(text) => { root.url-edited(text); }
+        HorizontalLayout {
+            spacing: 8px;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> url;
+                placeholder-text: "Paste YouTube video or playlist link here...";
+                enabled: !root.running && !root.playlist-prompt;
+                accepted => { root.start-download(); }
+                edited(text) => { root.url-edited(text); }
+            }
+            if root.url != "": Button {
+                text: "Clear";
+                enabled: !root.running;
+                clicked => { root.url = ""; }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: start;
+            Text { text: "Format:"; color: #8F98AD; font-size: 12px; vertical-alignment: center; }
+            Button {
+                text: "MP3";
+                primary: !root.format-flac;
+                enabled: !root.running;
+                clicked => { root.format-flac = false; }
+            }
+            Button {
+                text: "FLAC";
+                primary: root.format-flac;
+                enabled: !root.running;
+                clicked => { root.format-flac = true; }
+            }
+            Button {
+                text: "Open downloads folder";
+                clicked => { root.open-downloads(); }
+            }
         }
 
         if root.playlist-prompt: Rectangle {
-            background: #1B2030;
-            border-radius: 8px;
+            background: @linear-gradient(120deg, #1D2340 0%, #152A3A 100%);
+            border-radius: 10px;
             border-width: 1px;
-            border-color: #2D3650;
+            border-color: #3A4A73;
             VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
+                padding: 10px;
+                spacing: 8px;
                 Text {
                     text: "Playlist detected. Download the current track or the whole playlist?";
                     color: #E7EAF0;
@@ -94,9 +203,25 @@ export component AppWindow inherits Window {
             }
         }
 
-        ProgressIndicator {
-            indeterminate: root.running && root.progress <= 0;
-            progress: root.progress / 100;
+        Rectangle {
+            height: 8px;
+            border-radius: 4px;
+            background: #222A3F;
+            clip: true;
+            Rectangle {
+                height: 100%;
+                border-radius: 4px;
+                width: parent.width * root.progress / 100;
+                background: @linear-gradient(90deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
+                animate width { duration: 280ms; easing: ease-out; }
+            }
+            if root.running && root.progress <= 0: Rectangle {
+                width: parent.width * 0.35;
+                height: 100%;
+                background: rgba(255, 255, 255, 0.16);
+                x: root.shimmer ? parent.width * 0.65 : 0px;
+                animate x { duration: 900ms; easing: ease-in-out; }
+            }
         }
 
         ScrollView { vertical-stretch: 1; min-height: 40px;
@@ -115,9 +240,11 @@ export struct PlaylistItem {
 export component PlaylistWindow inherits Window {
     title: "DLYT — Select Playlist Tracks";
     preferred-width: 700px;
-    min-width: 560px;
+    min-width: 700px;
+    max-width: 700px;
     preferred-height: 540px;
-    min-height: 400px;
+    min-height: 540px;
+    max-height: 540px;
     background: #121623;
 
     in property <string> playlist-title: "Playlist";
@@ -135,6 +262,12 @@ export component PlaylistWindow inherits Window {
         spacing: 10px;
 
         Text { text: "Select tracks to download"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
+        Rectangle {
+            width: 120px;
+            height: 3px;
+            border-radius: 2px;
+            background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%);
+        }
         Text { text: root.playlist-title; color: #D4D9E6; font-size: 14px; wrap: word-wrap; }
         Text { text: root.summary; color: #AAB1C3; wrap: word-wrap; }
 
@@ -158,6 +291,7 @@ export component PlaylistWindow inherits Window {
                     for item[i] in root.items: Rectangle {
                         background: item.selected ? #1E2A3D : transparent;
                         border-radius: 6px;
+                        animate background { duration: 160ms; }
                         HorizontalLayout {
                             padding: 8px;
                             spacing: 10px;
@@ -212,10 +346,12 @@ component FieldLineEdit inherits Rectangle {
     preferred-height: 26px;
     clip: true;
     forward-focus: ti;
-    background: #1E2433;
+    background: ti.has-focus ? #26314A : #1E2433;
     border-radius: 4px;
     border-width: 1px;
     border-color: ti.has-focus ? #5DADE2 : #2D3650;
+    animate background { duration: 150ms; }
+    animate border-color { duration: 150ms; }
 
     placeholder := Text {
         x: 8px;
@@ -264,19 +400,31 @@ component CandidateRow inherits Rectangle {
     in property <int> tier: 0;
     in property <bool> active: false;
     callback clicked();
+    callback double-clicked();
 
-    background: root.active ? #23405E : #1B2233;
+    background: root.active ? #23405E : hover-area.has-hover ? #26314A : #1B2233;
     border-radius: 6px;
     border-width: root.active ? 1px : 0px;
     border-color: #5DADE2;
+    animate background { duration: 160ms; }
+    animate border-width { duration: 160ms; }
 
     HorizontalLayout {
         padding: 7px;
         spacing: 8px;
 
         Rectangle {
-            background: root.tier == 4 ? #0F766E : root.tier == 3 ? #2E7D32 : root.tier == 2 ? #2E6DA4 : root.tier == 1 ? #8A5A13 : #4B5563;
+            width: root.active ? 4px : 0px;
+            border-radius: 2px;
+            background: root.tier == 4 ? #14B8A6 : root.tier == 3 ? #35A852 : root.tier == 2 ? #3B82C6 : root.tier == 1 ? #D99A26 : #5B6B82;
+            animate width { duration: 180ms; easing: ease-out; }
+        }
+
+        Rectangle {
+            background: root.tier == 4 ? #0E9F8C : root.tier == 3 ? #35A852 : root.tier == 2 ? #3B82C6 : root.tier == 1 ? #B07A1E : #5B6B82;
             border-radius: 4px;
+            transform-scale: root.active ? 1.06 : 1.0;
+            animate transform-scale { duration: 160ms; }
             VerticalLayout {
                 padding-left: 6px;
                 padding-right: 6px;
@@ -300,17 +448,24 @@ component CandidateRow inherits Rectangle {
             vertical-alignment: top;
             font-size: 13px;
             horizontal-stretch: 1;
+            animate color { duration: 160ms; }
         }
     }
-    TouchArea { clicked => { root.clicked(); } }
+    hover-area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        double-clicked => { root.double-clicked(); }
+    }
 }
 
 export component ReviewWindow inherits Window {
     title: "DLYT — Review Metadata";
     preferred-width: 940px;
-    min-width: 800px;
+    min-width: 940px;
+    max-width: 940px;
     preferred-height: 820px;
-    min-height: 800px;
+    min-height: 820px;
+    max-height: 820px;
     background: #121623;
 
     in property <[CandidateItem]> candidates;
@@ -352,9 +507,15 @@ export component ReviewWindow inherits Window {
 
     VerticalLayout {
         padding: 12px;
-        spacing: 8px;
+        spacing: 6px;
 
         Text { text: "Review Metadata"; font-size: 20px; font-weight: 700; color: #E7EAF0; }
+        Rectangle {
+            width: 120px;
+            height: 3px;
+            border-radius: 2px;
+            background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%);
+        }
         Text { text: "Source: " + root.original-title + "\nParsed: " + root.original-parsed; color: #AAB1C3; wrap: word-wrap; }
 
         HorizontalLayout {
@@ -364,7 +525,7 @@ export component ReviewWindow inherits Window {
             Rectangle {
                 preferred-width: 300px;
                 horizontal-stretch: 0;
-                background: #171C2A;
+                background: @linear-gradient(180deg, #1A2133 0%, #141926 100%);
                 border-radius: 8px;
                 border-width: 1px;
                 border-color: #2A3145;
@@ -389,6 +550,7 @@ export component ReviewWindow inherits Window {
                                 tier: candidate.tier;
                                 active: index == root.selected;
                                 clicked => { root.selected = index; root.select(index); }
+                                double-clicked => { root.selected = index; root.select(index); root.accept(); }
                             }
                         }
                     }

@@ -17,7 +17,7 @@ static RE_FEAT_SPLIT: LazyLock<Regex> =
 static RE_BRACKET_VERSION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\s*[\(\[]([^\)\]]+)[\)\]]").unwrap());
 static RE_TITLE_VERSION_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\s*[-–—]\s*((remix|remaster(?:ed)?|live|acoustic|demo|edit|version|mix|cover|instrumental|karaoke|extended|radio).*)$").unwrap()
+    Regex::new(r"(?i)\s*[-–—]\s*((remix|remaster(?:ed)?|live|acoustic|demo|edit|version|mix|cover|instrumental|karaoke|extended|radio|sped|slowed|nightcore|reverb).*)$").unwrap()
 });
 static VERSION_WORD_RES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     VERSION_WORDS
@@ -88,6 +88,10 @@ const VERSION_WORDS: &[&str] = &[
     "version",
     "edition",
     "original",
+    "sped",
+    "slowed",
+    "nightcore",
+    "reverb",
 ];
 
 pub fn sanitize_filename(name: &str) -> String {
@@ -288,7 +292,12 @@ pub fn version_tags(text: &str) -> Vec<String> {
 
 pub fn versions_compatible(a: &[String], b: &[String]) -> bool {
     if a.is_empty() || b.is_empty() {
-        return true;
+        // One-sided identity versions are a mismatch: a source explicitly
+        // titled "(X Remix)"/"(Live)"/"(Acoustic)" is not the original
+        // recording, and vice versa. Soft tags (remaster, radio, edition)
+        // may be omitted by a provider without contradicting the source.
+        let other = if a.is_empty() { b } else { a };
+        return !other.iter().any(|w| is_identity_version_word(w));
     }
     let aset: BTreeSet<_> = a.iter().collect();
     let bset: BTreeSet<_> = b.iter().collect();
@@ -325,12 +334,158 @@ pub fn versions_compatible(a: &[String], b: &[String]) -> bool {
 }
 
 pub fn has_blocking_version_conflict(a: &str, b: &str) -> bool {
+    if remixer_names_conflict(a, b) {
+        return true;
+    }
     let av = version_tags(a);
     let bv = version_tags(b);
-    if av.is_empty() || bv.is_empty() {
-        return false;
-    }
     !versions_compatible(&av, &bv)
+}
+
+/// Version words that change a recording's identity (a remix, live take,
+/// acoustic version, cover...). Kept distinct from soft descriptors such as
+/// "remastered" or "radio edit" metadata that providers often omit.
+pub fn is_identity_version_word(word: &str) -> bool {
+    matches!(
+        word,
+        "remix"
+            | "mix"
+            | "edit"
+            | "bootleg"
+            | "rework"
+            | "live"
+            | "cover"
+            | "karaoke"
+            | "instrumental"
+            | "acoustic"
+            | "demo"
+            | "extended"
+            | "sped"
+            | "slowed"
+            | "nightcore"
+            | "reverb"
+    )
+}
+
+pub fn identity_version_tags(text: &str) -> Vec<String> {
+    version_tags(text)
+        .into_iter()
+        .filter(|w| is_identity_version_word(w))
+        .collect()
+}
+
+fn remixer_names_conflict(a: &str, b: &str) -> bool {
+    match (extract_remixer(a), extract_remixer(b)) {
+        (Some(x), Some(y)) => normalize_text(&x) != normalize_text(&y),
+        _ => false,
+    }
+}
+
+/// Extract the remixer named in a trailing version segment, e.g.
+/// "Song (Avicii Remix)" -> "Avicii", "Song - Tiesto Bootleg" -> "Tiesto".
+/// Generic segments ("(Extended Mix)", "(Remix)") yield `None`.
+pub fn extract_remixer(title: &str) -> Option<String> {
+    let segment = trailing_version_segment(title, true)?;
+    clean_remixer_segment(&segment)
+}
+
+const REMIXER_STRIP_WORDS: &[&str] = &[
+    "remix",
+    "mix",
+    "edit",
+    "bootleg",
+    "rework",
+    "extended",
+    "radio",
+    "version",
+    "original",
+    "instrumental",
+    "sped",
+    "up",
+    "slowed",
+    "nightcore",
+    "reverb",
+    "deluxe",
+    "edition",
+    "remaster",
+    "remastered",
+    "by",
+];
+
+fn clean_remixer_segment(segment: &str) -> Option<String> {
+    let mut tokens: Vec<&str> = segment
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| c.is_ascii_punctuation() && c != '&'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    while tokens
+        .last()
+        .is_some_and(|t| REMIXER_STRIP_WORDS.contains(&t.to_ascii_lowercase().as_str()))
+    {
+        tokens.pop();
+    }
+    while !tokens.is_empty()
+        && REMIXER_STRIP_WORDS.contains(&tokens[0].to_ascii_lowercase().as_str())
+    {
+        tokens.remove(0);
+    }
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+/// The trailing bracketed/dashed identity-version segment of a title,
+/// normalised to bracket form, e.g. "Song - X Remix" -> "(X Remix)".
+pub fn source_version_suffix(title: &str) -> Option<String> {
+    let segment = trailing_version_segment(title, false)?;
+    let cleaned = segment.trim().trim_matches(|c: char| c.is_whitespace());
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(format!("({cleaned})"))
+    }
+}
+
+/// Return the inside text of a trailing bracketed segment, or the tail after
+/// the last " - " separator, when it declares a version. With `remix_only`
+/// only remix-family segments qualify.
+fn trailing_version_segment(title: &str, remix_only: bool) -> Option<String> {
+    let qualifies = |segment: &str| -> bool {
+        if segment.trim().is_empty() {
+            return false;
+        }
+        if remix_only {
+            let lower = segment.to_ascii_lowercase();
+            ["remix", "mix", "bootleg", "rework", "edit"]
+                .iter()
+                .any(|w| {
+                    lower
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .any(|t| t == *w)
+                })
+        } else {
+            !identity_version_tags(segment).is_empty()
+        }
+    };
+
+    let trimmed = title.trim();
+    if trimmed.ends_with(')') || trimmed.ends_with(']') {
+        let open = if trimmed.ends_with(')') { '(' } else { '[' };
+        if let Some(idx) = trimmed[..trimmed.len() - 1].rfind(open) {
+            let inside = &trimmed[idx + 1..trimmed.len() - 1];
+            if qualifies(inside) {
+                return Some(inside.trim().to_string());
+            }
+        }
+        return None;
+    }
+
+    let splitter = &*RE_TITLE_SPLITTER;
+    let last = splitter.find_iter(trimmed).last()?;
+    let tail = trimmed[last.end()..].trim();
+    qualifies(tail).then(|| tail.to_string())
 }
 
 pub fn drop_feat_tail(s: &str) -> String {

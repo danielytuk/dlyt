@@ -7,7 +7,9 @@ pub const TARGET_CHANNELS: usize = 2;
 
 #[derive(Debug, Clone)]
 pub struct DecodedAudio {
-    /// Interleaved stereo float PCM, clamped to [-1.0, 1.0].
+    /// Interleaved stereo float PCM at [`TARGET_SAMPLE_RATE`]. This is the
+    /// analysis representation (fingerprinting); final output encoding uses
+    /// the native decoded audio so levels/rates are never altered by it.
     pub samples: Vec<f32>,
     pub sample_rate: u32,
     pub channels: usize,
@@ -15,11 +17,56 @@ pub struct DecodedAudio {
 
 impl DecodedAudio {
     pub fn duration_seconds(&self) -> f32 {
-        self.samples.len() as f32 / TARGET_CHANNELS as f32 / self.sample_rate as f32
+        self.samples.len() as f32 / self.channels.max(1) as f32 / self.sample_rate.max(1) as f32
     }
     pub fn mono(&self) -> Vec<f32> {
         stereo_to_mono(&self.samples)
     }
+}
+
+/// Audio decoded at its native sample rate and channel count, with sample
+/// values exactly as decoded (no clamping, normalising or resampling).
+#[derive(Debug, Clone)]
+pub struct NativeAudio {
+    pub samples: Vec<f32>,
+    pub sample_rate: u32,
+    pub channels: usize,
+    /// Source bit depth when reported by the decoder (0 = unknown).
+    pub bits_per_sample: u32,
+}
+
+impl NativeAudio {
+    pub fn duration_seconds(&self) -> f32 {
+        self.samples.len() as f32 / self.channels.max(1) as f32 / self.sample_rate.max(1) as f32
+    }
+
+    /// Stereo 44.1 kHz view for fingerprinting (Shazam). Borrows the native
+    /// samples when they already are 44.1 kHz stereo; otherwise converts.
+    /// This conversion is analysis-only and never feeds final encoding.
+    pub fn to_44k_stereo_cow(&self) -> Result<std::borrow::Cow<'_, [f32]>> {
+        if self.sample_rate == TARGET_SAMPLE_RATE && self.channels == TARGET_CHANNELS {
+            return Ok(std::borrow::Cow::Borrowed(&self.samples));
+        }
+        let stereo = into_stereo_interleaved(self.samples.clone(), self.channels);
+        Ok(std::borrow::Cow::Owned(resample_interleaved_stereo(
+            stereo,
+            self.sample_rate,
+            TARGET_SAMPLE_RATE,
+        )?))
+    }
+}
+
+/// Decode a file once at its native rate/channels (used for final encoding
+/// and, via [`NativeAudio::to_44k_stereo_cow`], for fingerprinting).
+pub fn decode_native_audio(path: &Path) -> Result<NativeAudio> {
+    let native =
+        decode_native(path).with_context(|| format!("failed to decode {}", path.display()))?;
+    Ok(NativeAudio {
+        samples: native.samples,
+        sample_rate: native.sample_rate,
+        channels: native.channels,
+        bits_per_sample: native.bits_per_sample,
+    })
 }
 
 pub fn decode_to_44k_stereo(path: &Path) -> Result<Vec<f32>> {
@@ -220,6 +267,7 @@ struct NativeDecoded {
     samples: Vec<f32>,
     sample_rate: u32,
     channels: usize,
+    bits_per_sample: u32,
 }
 
 fn decode_native(path: &Path) -> Result<NativeDecoded> {
@@ -253,6 +301,7 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
         .sample_rate
         .ok_or_else(|| anyhow!("unknown sample rate"))?;
     let params_channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
+    let bits_per_sample = track.codec_params.bits_per_sample.unwrap_or(0);
     let capacity_hint = track
         .codec_params
         .n_frames
@@ -313,6 +362,7 @@ fn decode_native(path: &Path) -> Result<NativeDecoded> {
         samples,
         sample_rate: actual_rate,
         channels: actual_channels,
+        bits_per_sample,
     })
 }
 
@@ -522,42 +572,74 @@ pub fn shazam_windows_16k(stereo_44k: &[f32]) -> Vec<Vec<f32>> {
     out
 }
 
+/// Encode MP3 from decoded float samples at their native sample rate and
+/// channel count (mono or stereo; >2 channels are downmixed to stereo, the
+/// MP3 maximum). Samples are handed to LAME as IEEE float exactly as
+/// decoded — no clamping, normalising, volume change or zero-padding of the
+/// final partial chunk — at the maximum 320 kbps with best-quality settings.
+/// Resampling happens only when the native rate is not representable in MP3.
 #[cfg(feature = "mp3")]
-pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
-    use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, InterleavedPcm, Quality};
+pub fn encode_mp3_native(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    output: &Path,
+) -> Result<()> {
+    use mp3lame_encoder::{Bitrate, Builder, FlushNoGap, InterleavedPcm, MonoPcm, Quality};
+
+    let channels = channels.max(1);
+    const MP3_RATES: [u32; 9] = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
+    let resampled: Option<Vec<f32>> = if MP3_RATES.contains(&sample_rate) {
+        None
+    } else {
+        Some(resample_interleaved(
+            samples.to_vec(),
+            sample_rate,
+            TARGET_SAMPLE_RATE,
+            channels,
+        )?)
+    };
+    let rate = if resampled.is_some() {
+        TARGET_SAMPLE_RATE
+    } else {
+        sample_rate
+    };
+    let input: &[f32] = resampled.as_deref().unwrap_or(samples);
+    let downmixed: Option<Vec<f32>> = (channels > 2).then(|| downmix_to_stereo(input, channels));
+    let input: &[f32] = downmixed.as_deref().unwrap_or(input);
+    let channels = downmixed.as_ref().map_or(channels, |_| 2);
+    let frames = input.len() / channels;
+    let input = &input[..frames * channels];
 
     let mut encoder = Builder::new()
         .ok_or_else(|| anyhow!("failed to create LAME builder"))?
-        .with_num_channels(2)
+        .with_num_channels(channels as u8)
         .map_err(|e| anyhow!("LAME channels: {e}"))?
-        .with_sample_rate(TARGET_SAMPLE_RATE)
+        .with_sample_rate(rate)
         .map_err(|e| anyhow!("LAME sample rate: {e}"))?
-        .with_brate(Bitrate::Kbps128)
+        .with_brate(Bitrate::Kbps320)
         .map_err(|e| anyhow!("LAME bitrate: {e}"))?
-        .with_quality(Quality::Good)
+        .with_quality(Quality::Best)
         .map_err(|e| anyhow!("LAME quality: {e}"))?
         .build()
         .map_err(|e| anyhow!("LAME build: {e}"))?;
 
-    let frames_per_chunk = 1152;
-    let samples_per_chunk = frames_per_chunk * TARGET_CHANNELS;
+    let frames_per_chunk = 8192usize;
+    let samples_per_chunk = frames_per_chunk * channels;
     let mut encoded = Vec::new();
-    let mut input = Vec::<i16>::with_capacity(samples_per_chunk);
     let mut out_buf =
         Vec::with_capacity(mp3lame_encoder::max_required_buffer_size(frames_per_chunk));
-    for chunk in stereo_44k.chunks(samples_per_chunk) {
-        input.clear();
-        input.extend(chunk.iter().map(|x| {
-            let clamped = x.clamp(-1.0, 1.0);
-            (clamped * i16::MAX as f32).round() as i16
-        }));
-        if input.len() < samples_per_chunk {
-            input.resize(samples_per_chunk, 0);
-        }
+    for chunk in input.chunks(samples_per_chunk) {
         out_buf.clear();
-        let encoded_size = encoder
-            .encode(InterleavedPcm(&input), out_buf.spare_capacity_mut())
-            .map_err(|e| anyhow!("LAME encode: {e}"))?;
+        let encoded_size = if channels == 1 {
+            encoder
+                .encode(MonoPcm(chunk), out_buf.spare_capacity_mut())
+                .map_err(|e| anyhow!("LAME encode: {e}"))?
+        } else {
+            encoder
+                .encode(InterleavedPcm(chunk), out_buf.spare_capacity_mut())
+                .map_err(|e| anyhow!("LAME encode: {e}"))?
+        };
         unsafe {
             out_buf.set_len(encoded_size);
         }
@@ -575,31 +657,86 @@ pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
 }
 
 #[cfg(not(feature = "mp3"))]
-pub fn encode_mp3(_stereo_44k: &[f32], _output: &Path) -> Result<()> {
+pub fn encode_mp3_native(
+    _samples: &[f32],
+    _channels: usize,
+    _sample_rate: u32,
+    _output: &Path,
+) -> Result<()> {
     Err(anyhow!("MP3 support not compiled (enable feature `mp3`)"))
 }
 
+/// Encode stereo 44.1 kHz float PCM (legacy analysis-shaped input).
+pub fn encode_mp3(stereo_44k: &[f32], output: &Path) -> Result<()> {
+    encode_mp3_native(stereo_44k, TARGET_CHANNELS, TARGET_SAMPLE_RATE, output)
+}
+
+/// Downmix multichannel audio to stereo (FL/FR kept, centre and surrounds
+/// folded in at -3 dB). Only used for MP3, which supports at most 2 channels.
+pub fn downmix_to_stereo(samples: &[f32], channels: usize) -> Vec<f32> {
+    let channels = channels.max(1);
+    if channels <= 2 {
+        return samples.to_vec();
+    }
+    let frames = samples.len() / channels;
+    let mut out = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
+        let base = frame * channels;
+        let mut left = samples[base];
+        let mut right = samples[base + 1];
+        if channels >= 3 {
+            let centre = samples[base + 2] * std::f32::consts::FRAC_1_SQRT_2;
+            left += centre;
+            right += centre;
+        }
+        if channels >= 5 {
+            left += samples[base + 4] * std::f32::consts::FRAC_1_SQRT_2;
+        }
+        if channels >= 6 {
+            right += samples[base + 5] * std::f32::consts::FRAC_1_SQRT_2;
+        }
+        out.push(left);
+        out.push(right);
+    }
+    out
+}
+
+/// Encode FLAC losslessly from decoded float samples at their native sample
+/// rate and channel count. Integer conversion uses the exact reciprocal of
+/// the decoder's full-scale mapping (32768 for 16-bit, 2^23 for 24-bit) and
+/// saturates only at the integer limits, so in-range samples round-trip at
+/// identical level. Sources reporting >=24-bit depth keep 24-bit output.
 #[cfg(feature = "flac")]
-pub fn encode_flac(stereo_44k: &[f32], output: &Path) -> Result<()> {
+pub fn encode_flac_native(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    output: &Path,
+) -> Result<()> {
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
 
-    let pcm_i32 = stereo_44k
+    let channels = channels.max(1);
+    let bits: usize = if bits_per_sample >= 24 { 24 } else { 16 };
+    let scale = (1u32 << (bits - 1)) as f32;
+    let min = -(1i32 << (bits - 1));
+    let max = (1i32 << (bits - 1)) - 1;
+    let pcm_i32 = samples
         .iter()
         .map(|x| {
-            let clamped = x.clamp(-1.0, 1.0);
-            ((clamped * i16::MAX as f32).round() as i16) as i32
+            if x.is_finite() {
+                (x * scale).round().clamp(min as f32, max as f32) as i32
+            } else {
+                0
+            }
         })
         .collect::<Vec<_>>();
     let config = flacenc::config::Encoder::default()
         .into_verified()
         .map_err(|e| anyhow!("FLAC config: {e:?}"))?;
-    let source = flacenc::source::MemSource::from_samples(
-        &pcm_i32,
-        TARGET_CHANNELS,
-        16,
-        TARGET_SAMPLE_RATE as usize,
-    );
+    let source =
+        flacenc::source::MemSource::from_samples(&pcm_i32, channels, bits, sample_rate as usize);
     let flac_stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
         .map_err(|e| anyhow!("FLAC encode: {e:?}"))?;
     let mut sink = flacenc::bitsink::ByteSink::new();
@@ -617,8 +754,19 @@ pub fn encode_flac(stereo_44k: &[f32], output: &Path) -> Result<()> {
 }
 
 #[cfg(not(feature = "flac"))]
-pub fn encode_flac(_stereo_44k: &[f32], _output: &Path) -> Result<()> {
+pub fn encode_flac_native(
+    _samples: &[f32],
+    _channels: usize,
+    _sample_rate: u32,
+    _bits_per_sample: u32,
+    _output: &Path,
+) -> Result<()> {
     Err(anyhow!("FLAC support not compiled (enable feature `flac`)"))
+}
+
+/// Encode stereo 44.1 kHz float PCM (legacy analysis-shaped input).
+pub fn encode_flac(stereo_44k: &[f32], output: &Path) -> Result<()> {
+    encode_flac_native(stereo_44k, TARGET_CHANNELS, TARGET_SAMPLE_RATE, 16, output)
 }
 
 pub fn encode_audio(
@@ -626,18 +774,107 @@ pub fn encode_audio(
     output: &Path,
     format: crate::model::OutputFormat,
 ) -> Result<()> {
+    encode_audio_native(
+        stereo_44k,
+        TARGET_CHANNELS,
+        TARGET_SAMPLE_RATE,
+        16,
+        output,
+        format,
+    )
+}
+
+/// Encode decoded samples at their native rate/channels in the requested
+/// format, without any level, rate or channel alteration beyond what the
+/// target container itself requires.
+pub fn encode_audio_native(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    output: &Path,
+    format: crate::model::OutputFormat,
+) -> Result<()> {
     match format {
-        crate::model::OutputFormat::Mp3 => encode_mp3(stereo_44k, output),
-        crate::model::OutputFormat::Flac => encode_flac(stereo_44k, output),
+        crate::model::OutputFormat::Mp3 => {
+            encode_mp3_native(samples, channels, sample_rate, output)
+        }
+        crate::model::OutputFormat::Flac => {
+            encode_flac_native(samples, channels, sample_rate, bits_per_sample, output)
+        }
     }
+}
+
+/// True when the source file's audio already is in the requested output
+/// format, so it can be copied byte-for-byte (only tags are rewritten).
+pub fn source_matches_output_format(path: &Path, format: crate::model::OutputFormat) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = file.read(&mut head) else {
+        return false;
+    };
+    match format {
+        crate::model::OutputFormat::Mp3 => matches!(detect_container(&head[..n]), "mp3" | "mpeg"),
+        crate::model::OutputFormat::Flac => detect_container(&head[..n]) == "flac",
+    }
+}
+
+/// Render the output file untouched whenever possible: if the downloaded
+/// audio already matches the requested format, its bytes are copied 1:1
+/// (no decode/re-encode at all) and only metadata tags are written later;
+/// otherwise the native decoded samples are encoded as faithfully as the
+/// target format allows.
+pub fn encode_audio_from_source(
+    source: &Path,
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bits_per_sample: u32,
+    output: &Path,
+    format: crate::model::OutputFormat,
+) -> Result<()> {
+    if source_matches_output_format(source, format) {
+        if output.exists() {
+            return Err(anyhow!("output already exists: {}", output.display()));
+        }
+        let tmp = output.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
+        std::fs::copy(source, &tmp).with_context(|| {
+            format!(
+                "copy untouched audio {} -> {}",
+                source.display(),
+                tmp.display()
+            )
+        })?;
+        return match std::fs::rename(&tmp, output) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e.into())
+            }
+        };
+    }
+    encode_audio_native(
+        samples,
+        channels,
+        sample_rate,
+        bits_per_sample,
+        output,
+        format,
+    )
 }
 
 pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
     samples
         .iter()
         .map(|x| {
-            let clamped = x.clamp(-1.0, 1.0);
-            (clamped * i16::MAX as f32).round() as i16
+            if x.is_finite() {
+                (x * 32768.0).round().clamp(-32768.0, 32767.0) as i16
+            } else {
+                0
+            }
         })
         .collect()
 }

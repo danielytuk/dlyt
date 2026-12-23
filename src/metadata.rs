@@ -359,6 +359,11 @@ pub fn source_hint_candidate(hints: &SourceHints) -> TrackMeta {
     m.title = title.to_string();
     m.artist = artist.to_string();
     m.album_artist = artist.to_string();
+    if let Some(remixer) =
+        crate::matching::extract_remixer(title).or_else(|| crate::matching::extract_remixer(raw))
+    {
+        m.remixer = remixer;
+    }
     m.source = Provider::YouTubeTitle.name().into();
     m.source_url = hints.source_url.clone();
     m.provenance.insert("title".into(), "source_hint".into());

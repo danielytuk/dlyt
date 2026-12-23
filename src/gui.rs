@@ -108,7 +108,11 @@ pub fn run() -> anyhow::Result<()> {
             app.set_playlist_prompt(false);
 
             let output_dir = crate::pipeline::downloads_dir();
-            let format = OutputFormat::Mp3;
+            let format = if app.get_format_flac() {
+                OutputFormat::Flac
+            } else {
+                OutputFormat::Mp3
+            };
             let id3_version = Id3Version::V23;
             app.set_running(true);
             app.set_progress(0);
@@ -318,6 +322,12 @@ pub fn run() -> anyhow::Result<()> {
         }
     });
 
+    app.on_open_downloads(|| {
+        let dir = crate::pipeline::downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        open_folder(&dir);
+    });
+
     tokio::task::block_in_place(|| app.run())?;
     Ok(())
 }
@@ -338,6 +348,37 @@ fn prompt_for_playlist(app: Option<&AppWindow>, text: &str) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Open a folder with the platform file manager (best-effort).
+#[cfg(feature = "gui")]
+fn open_folder(dir: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(dir);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(dir);
+        c
+    };
+    #[cfg(any(windows, target_os = "macos", unix))]
+    {
+        let _ = cmd.spawn();
+    }
+    #[cfg(not(any(windows, target_os = "macos", unix)))]
+    {
+        let _ = dir;
     }
 }
 
@@ -635,7 +676,7 @@ pub async fn select_playlist_tracks(
         let app = Rc::new(PlaylistWindow::new().expect("playlist window"));
         app.set_playlist_title(title.clone().into());
         app.set_summary(
-            format!("{total} tracks found. Uncheck any tracks you don't want, then download.")
+            format!("{total} of {total} selected. Uncheck any tracks you don't want, then download.")
                 .into(),
         );
         let items: Vec<PlaylistItem> = entries
@@ -656,15 +697,31 @@ pub async fn select_playlist_tracks(
         let model = Rc::new(slint::VecModel::from(items));
         app.set_items(slint::ModelRc::from(model.clone()));
 
+        fn update_count(
+            app: &PlaylistWindow,
+            model: &Rc<slint::VecModel<PlaylistItem>>,
+            total: usize,
+        ) {
+            let selected = (0..total)
+                .filter(|&i| model.row_data(i).map(|r| r.selected).unwrap_or(true))
+                .count();
+            app.set_summary(
+                format!("{selected} of {total} selected. Uncheck any tracks you don't want, then download.")
+                    .into(),
+            );
+        }
         let model_toggle = model.clone();
+        let app_toggle = app.clone();
         app.on_toggle(move |idx, checked| {
             let i = idx.max(0) as usize;
             if let Some(mut row) = model_toggle.row_data(i) {
                 row.selected = checked;
                 model_toggle.set_row_data(i, row);
             }
+            update_count(&app_toggle, &model_toggle, total);
         });
         let model_all = model.clone();
+        let app_all = app.clone();
         app.on_select_all(move || {
             for i in 0..total {
                 if let Some(mut row) = model_all.row_data(i) {
@@ -672,8 +729,10 @@ pub async fn select_playlist_tracks(
                     model_all.set_row_data(i, row);
                 }
             }
+            update_count(&app_all, &model_all, total);
         });
         let model_none = model.clone();
+        let app_none = app.clone();
         app.on_select_none(move || {
             for i in 0..total {
                 if let Some(mut row) = model_none.row_data(i) {
@@ -681,6 +740,7 @@ pub async fn select_playlist_tracks(
                     model_none.set_row_data(i, row);
                 }
             }
+            update_count(&app_none, &model_none, total);
         });
 
         let app_accept = app.clone();

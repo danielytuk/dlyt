@@ -391,7 +391,8 @@ fn score_one(
     let hard_provider = provider != Provider::YouTubeTitle
         && meta.provider_ids.values().any(|v| !v.trim().is_empty())
         && title_sim >= 0.72
-        && artist_sim >= 0.60;
+        && artist_sim >= 0.60
+        && !has_blocking_version_conflict(title_source, &meta.title);
     let hard_identity_match = hard_isrc
         || hard_provider
         || provider_id_match(
@@ -441,10 +442,16 @@ fn score_one(
         ));
     }
     if has_blocking_version_conflict(title_source, &meta.title) {
-        blocking_conflicts.push(format!(
-            "version contradiction: {title_source} vs {}",
-            meta.title
-        ));
+        match crate::matching::extract_remixer(title_source) {
+            Some(remixer) => blocking_conflicts.push(format!(
+                "source is a remix by {remixer} but candidate is not: {title_source} vs {}",
+                meta.title
+            )),
+            None => blocking_conflicts.push(format!(
+                "version contradiction: {title_source} vs {}",
+                meta.title
+            )),
+        }
     }
     if let Some(isrc) = hints
         .existing_tags

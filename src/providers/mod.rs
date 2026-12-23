@@ -97,7 +97,18 @@ pub fn query_from_hints(hints: &SourceHints, best: Option<&TrackMeta>) -> String
     if let Some(m) = best {
         let b_artist = m.artist.trim();
         let b_title = m.title.trim();
-        if !b_artist.is_empty() || !b_title.is_empty() {
+        // When the source declares an identity version (remix, live, ...)
+        // that the current best candidate lacks, keep querying with the
+        // source title so providers can return the actual remix/version
+        // instead of reinforcing the original recording.
+        let source_title = if hints.parsed_title.is_empty() {
+            hints.raw_title.trim()
+        } else {
+            hints.parsed_title.trim()
+        };
+        let version_mismatch =
+            crate::matching::has_blocking_version_conflict(source_title, b_title);
+        if !version_mismatch && (!b_artist.is_empty() || !b_title.is_empty()) {
             let mut alt = Vec::new();
             if !b_artist.is_empty() {
                 alt.push(b_artist.to_string());

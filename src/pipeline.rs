@@ -222,14 +222,13 @@ pub async fn process_single_video_report(
     } else {
         source_url.clone()
     };
-    emit(&options, 25, "Decoding + resampling audio…");
+    emit(&options, 25, "Decoding audio (native quality)…");
     let decode_path = downloaded.path.clone();
-    let decoded = tokio::task::spawn_blocking(move || {
-        crate::audio::decode_to_44k_stereo_detailed(&decode_path)
-    })
-    .await
-    .context("audio decode worker")?
-    .context("decode downloaded audio")?;
+    let native =
+        tokio::task::spawn_blocking(move || crate::audio::decode_native_audio(&decode_path))
+            .await
+            .context("audio decode worker")?
+            .context("decode downloaded audio")?;
     check_cancelled(&options)?;
 
     let hints = crate::metadata::hints_from_title(
@@ -237,7 +236,7 @@ pub async fn process_single_video_report(
         &channel,
         &source_for_meta,
         &source_id,
-        duration_seconds.or(Some(decoded.duration_seconds())),
+        duration_seconds.or(Some(native.duration_seconds())),
         &options.playlist_title,
         options.playlist_index,
         options.playlist_total,
@@ -261,17 +260,25 @@ pub async fn process_single_video_report(
     }
 
     let mut auto_filled = false;
+    let mut user_reviewed = false;
     if !options.no_metadata {
         emit(&options, 45, "Metadata: Shazam + tiered providers…");
         let engine = crate::metadata::MetadataEngine::new(providers_client()?);
-        let result = engine
-            .identify_with_review(
-                hints.clone(),
-                &decoded.samples,
-                options.review,
-                options.duplicates.as_ref(),
-            )
-            .await;
+        // The 44.1 kHz stereo conversion exists only for fingerprinting;
+        // final encoding below uses the untouched native samples.
+        let result = {
+            let samples_44k = native
+                .to_44k_stereo_cow()
+                .context("convert audio for recognition")?;
+            engine
+                .identify_with_review(
+                    hints.clone(),
+                    &samples_44k,
+                    options.review,
+                    options.duplicates.as_ref(),
+                )
+                .await
+        };
         diagnostics.extend(result.diagnostics.clone());
         candidates = result.candidates.clone();
         auto_filled = result.auto_filled;
@@ -296,6 +303,7 @@ pub async fn process_single_video_report(
                 Some(user_confirmed) => {
                     meta = user_confirmed;
                     auto_filled = true;
+                    user_reviewed = true;
                 }
                 None => {
                     diagnostics.push("review skipped track".into());
@@ -335,6 +343,36 @@ pub async fn process_single_video_report(
         meta.album_artist = meta.artist.clone();
     }
     meta.album = crate::matching::clean_album_name(&meta.album);
+
+    // Never silently save a remix/live/etc. as the original recording: when
+    // the source title declares an identity version the chosen candidate
+    // lacks (and nobody reviewed the match), preserve the source version
+    // suffix and remixer credit on the output instead of dropping them.
+    if !user_reviewed {
+        let source_title = if hints.parsed_title.is_empty() {
+            hints.raw_title.as_str()
+        } else {
+            hints.parsed_title.as_str()
+        };
+        if crate::matching::has_blocking_version_conflict(source_title, &meta.title)
+            && let Some(suffix) = crate::matching::source_version_suffix(source_title)
+                .or_else(|| crate::matching::source_version_suffix(&hints.raw_title))
+        {
+            let suffix_words = suffix.trim_matches(|c| c == '(' || c == ')').to_lowercase();
+            if !meta.title.to_lowercase().contains(&suffix_words) {
+                diagnostics.push(format!(
+                    "source declares a version the matched candidate lacks; preserved suffix {suffix}"
+                ));
+                meta.title = format!("{} {}", meta.title.trim(), suffix);
+            }
+        }
+        if meta.remixer.trim().is_empty()
+            && let Some(remixer) = crate::matching::extract_remixer(source_title)
+                .or_else(|| crate::matching::extract_remixer(&hints.raw_title))
+        {
+            meta.remixer = remixer;
+        }
+    }
 
     // Preserve real album/disc/track numbering when known; playlist ordering is only a fallback.
     if let Some(index) = options.playlist_index.filter(|x| *x > 0) {
@@ -398,9 +436,18 @@ pub async fn process_single_video_report(
     let id3_version = options.id3_version;
     let render_tmp = tmp.clone();
     let render_out = output_path.clone();
+    let source_for_render = downloaded.path.clone();
     let joined = tokio::task::spawn_blocking(move || {
         let result: Result<TrackMeta> = (|| {
-            crate::audio::encode_audio(&decoded.samples, &render_tmp, format)?;
+            crate::audio::encode_audio_from_source(
+                &source_for_render,
+                &native.samples,
+                native.channels,
+                native.sample_rate,
+                native.bits_per_sample,
+                &render_tmp,
+                format,
+            )?;
             crate::tagging::write_tags(&render_tmp, &meta, format, id3_version)?;
             if render_out.exists() {
                 anyhow::bail!(
