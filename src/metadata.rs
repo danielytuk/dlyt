@@ -219,6 +219,17 @@ impl MetadataEngine {
                 stop_reason = scoring::stop_reason(&scored, CONFIDENCE_THRESHOLD);
                 break;
             }
+            // A confident derived version candidate (original match adapted
+            // to the declared remix/version) also stops the provider search.
+            if derive_version_candidate(&scored, &hints, &self.learning)
+                .map(|d| d.score.match_confidence >= CONFIDENCE_THRESHOLD)
+                .unwrap_or(false)
+            {
+                diagnostics
+                    .push("derived version candidate confident; stopping provider search".into());
+                stop_reason = "derived_version_confident".into();
+                break;
+            }
 
             let provider = providers_left.remove(0);
             let best = scored.first().map(|c| c.meta.clone());
@@ -245,7 +256,11 @@ impl MetadataEngine {
             }
         }
 
-        let scored = score(&candidates, &hints, &self.learning);
+        let mut scored = score(&candidates, &hints, &self.learning);
+        if let Some(derived) = derive_version_candidate(&scored, &hints, &self.learning) {
+            diagnostics.push("derived version candidate from original match".into());
+            scored.insert(0, derived);
+        }
         if stop_reason.is_empty() {
             stop_reason = scoring::stop_reason(&scored, CONFIDENCE_THRESHOLD);
         }
@@ -291,6 +306,16 @@ impl MetadataEngine {
                         .cloned()
                         .unwrap_or_default()
                 });
+            // The merge above may have refilled fields from the original
+            // recording; derived version candidates must keep them cleared.
+            if m.provenance.contains_key("derived_from_original") {
+                strip_recording_identity(m);
+                m.album.clear();
+                m.track_number.clear();
+                m.track_total.clear();
+                m.disc_number.clear();
+                m.disc_total.clear();
+            }
         }
 
         if let Some(dups) = duplicates {
@@ -341,6 +366,150 @@ fn query_should_stop(candidates: &[ScoredCandidate], threshold: f32) -> bool {
         && (best.score.match_confidence >= threshold
             || best.score.hard_identity_match
             || scoring::has_two_independent_source_agreement(candidates))
+}
+
+/// Extra-field/provenance keys that identify one specific recording/release
+/// and must never be inherited from the original recording onto a different
+/// version (remix, live, ...) of the same song.
+const RECORDING_IDENTITY_KEYS: &[&str] = &[
+    "isrc",
+    "barcode",
+    "upc",
+    "ean",
+    "catalog",
+    "catalog_number",
+    "catalogno",
+    "catalog_no",
+    "label_code",
+    "grid",
+    "release_id",
+];
+
+fn is_recording_identity_key(key: &str) -> bool {
+    RECORDING_IDENTITY_KEYS
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+/// Clear recording-specific identifiers (ISRC, provider IDs, barcode-style
+/// extra fields) while keeping descriptive metadata.
+pub fn strip_recording_identity(m: &mut TrackMeta) {
+    m.isrc.clear();
+    m.provider_ids.clear();
+    m.extra_fields.retain(|k, _| !is_recording_identity_key(k));
+    m.provenance.retain(|k, _| !is_recording_identity_key(k));
+}
+
+/// Build a candidate for a version (remix/live/...) the source title declares
+/// but no provider matched directly: take the best match for the underlying
+/// original song, apply the source version suffix and remixer credit, keep
+/// descriptive metadata, and clear recording-specific identity (ISRC,
+/// provider IDs, album/track/disc numbering). Returns `None` when the source
+/// declares no identity version, a true version match already exists at
+/// confidence threshold, or no plausible original match exists.
+pub fn derive_version_candidate(
+    scored: &[ScoredCandidate],
+    hints: &SourceHints,
+    learning: &crate::learning::LearningStore,
+) -> Option<ScoredCandidate> {
+    let source_title = if hints.parsed_title.trim().is_empty() {
+        hints.raw_title.as_str()
+    } else {
+        hints.parsed_title.as_str()
+    };
+    let suffix = crate::matching::source_version_suffix(source_title)
+        .or_else(|| crate::matching::source_version_suffix(&hints.raw_title))?;
+
+    // A confident true version match needs no derivation.
+    let has_true_match = scored.iter().any(|c| {
+        c.score.match_confidence >= CONFIDENCE_THRESHOLD
+            && c.score.blocking_conflicts.is_empty()
+            && !crate::matching::has_blocking_version_conflict(source_title, &c.meta.title)
+    });
+    if has_true_match {
+        return None;
+    }
+
+    // Base pool: originals (no identity version of their own).
+    let pool: Vec<&TrackMeta> = scored
+        .iter()
+        .map(|c| &c.meta)
+        .filter(|m| crate::matching::identity_version_tags(&m.title).is_empty())
+        .collect();
+    if pool.is_empty() {
+        return None;
+    }
+    let stripped_pool: Vec<TrackMeta> = pool
+        .iter()
+        .map(|m| {
+            let mut c = (*m).clone();
+            c.title = crate::matching::strip_identity_version_suffix(&c.title);
+            c
+        })
+        .collect();
+
+    let mut base_hints = hints.clone();
+    base_hints.parsed_title = crate::matching::strip_identity_version_suffix(source_title);
+    let base_scored = score(&stripped_pool, &base_hints, learning);
+    let best = base_scored
+        .iter()
+        .find(|c| c.score.blocking_conflicts.is_empty())?;
+    if best.score.match_confidence < 0.50 {
+        return None;
+    }
+    let original = pool.iter().find(|m| {
+        normalize_text(&crate::matching::strip_identity_version_suffix(&m.title))
+            == normalize_text(&best.meta.title)
+            && normalize_text(&m.artist) == normalize_text(&best.meta.artist)
+            && m.provider() == best.meta.provider()
+    })?;
+
+    let mut meta = (*original).clone();
+    let base_title = crate::matching::strip_identity_version_suffix(&meta.title);
+    meta.title = format!("{base_title} {suffix}").trim().to_string();
+    if meta.remixer.trim().is_empty()
+        && let Some(remixer) = crate::matching::extract_remixer(source_title)
+            .or_else(|| crate::matching::extract_remixer(&hints.raw_title))
+    {
+        meta.remixer = remixer;
+    }
+    // Descriptive fields carry over; recording identity does not.
+    meta.album.clear();
+    meta.track_number.clear();
+    meta.track_total.clear();
+    meta.disc_number.clear();
+    meta.disc_total.clear();
+    strip_recording_identity(&mut meta);
+    meta.confidence = best.score.match_confidence;
+    meta.provenance.insert(
+        "derived_from_original".into(),
+        format!("{} (original recording match)", meta.provider().name()),
+    );
+    let note =
+        "Derived from the original recording; ISRC/provider IDs and album/track numbers cleared";
+    if !meta.conflicts.iter().any(|c| c == note) {
+        meta.conflicts.push(note.to_string());
+    }
+
+    Some(ScoredCandidate {
+        meta,
+        score: CandidateScore {
+            match_confidence: best.score.match_confidence,
+            evidence_tier: MatchTier::for_score(best.score.match_confidence),
+            field_confidence: best.score.field_confidence.clone(),
+            match_margin: best.score.match_margin,
+            independent_agreements: best.score.independent_agreements,
+            hard_identity_match: false,
+            blocking_conflicts: Vec::new(),
+            conflicts: vec![note.to_string()],
+            explanation: vec![format!(
+                "Original-song match at {:.0}% adapted to the declared version in the source title",
+                best.score.match_confidence * 100.0
+            )],
+            completeness: best.score.completeness,
+            provider: best.meta.provider().into(),
+        },
+    })
 }
 
 pub fn source_hint_candidate(hints: &SourceHints) -> TrackMeta {

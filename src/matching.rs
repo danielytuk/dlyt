@@ -448,6 +448,33 @@ pub fn source_version_suffix(title: &str) -> Option<String> {
     }
 }
 
+/// Remove a trailing identity-version segment, e.g. "Song (DJ X Remix)" ->
+/// "Song", "Song - DJ X Remix" -> "Song". Titles without such a segment are
+/// returned unchanged (trimmed).
+pub fn strip_identity_version_suffix(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.ends_with(')') || trimmed.ends_with(']') {
+        let open = if trimmed.ends_with(')') { '(' } else { '[' };
+        if let Some(idx) = trimmed[..trimmed.len() - 1].rfind(open) {
+            let inside = &trimmed[idx + 1..trimmed.len() - 1];
+            if !identity_version_tags(inside).is_empty() {
+                return trimmed[..idx]
+                    .trim_end()
+                    .trim_end_matches('-')
+                    .trim()
+                    .to_string();
+            }
+        }
+        return trimmed.to_string();
+    }
+    if let Some(segment) = trailing_version_segment(trimmed, false)
+        && let Some(base) = trimmed.strip_suffix(segment.trim())
+    {
+        return base.trim_end().trim_end_matches('-').trim().to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Return the inside text of a trailing bracketed segment, or the tail after
 /// the last " - " separator, when it declares a version. With `remix_only`
 /// only remix-family segments qualify.

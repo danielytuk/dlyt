@@ -1,234 +1,4 @@
-﻿import { Button, LineEdit, ScrollView, CheckBox } from "std-widgets.slint";
-
-export component AppWindow inherits Window {
-    title: "DLYT";
-    icon: @image-url("../../icon.ico");
-    // Fixed-size window: equal min/max/preferred constraints make Slint's
-    // winit backend treat the window as non-resizable (no maximise button).
-    preferred-width: 560px;
-    min-width: 560px;
-    max-width: 560px;
-    preferred-height: 400px;
-    min-height: 400px;
-    max-height: 400px;
-    background: #121623;
-
-    in-out property <string> url: "";
-    in-out property <string> status: "Paste a YouTube link — download starts automatically.";
-    in-out property <int> progress: 0;
-    in-out property <bool> running: false;
-    in-out property <bool> busy: false;
-    in-out property <bool> playlist-prompt: false;
-    in-out property <bool> format-flac: false;
-    in property <bool> update-available: false;
-    in property <string> update-text: "";
-    in-out property <bool> eq-high: false;
-    in-out property <bool> shimmer: false;
-
-    callback start-download();
-    callback cancel();
-    callback url-edited(string);
-    callback playlist-choice(int);
-    callback update-now();
-    callback update-dismiss();
-    callback open-downloads();
-
-    Timer {
-        interval: 460ms;
-        running: true;
-        triggered => { root.eq-high = !root.eq-high; }
-    }
-    Timer {
-        interval: 920ms;
-        running: root.running && root.progress <= 0;
-        triggered => { root.shimmer = !root.shimmer; }
-    }
-
-    VerticalLayout {
-        padding: 18px;
-        spacing: 12px;
-
-        HorizontalLayout {
-            spacing: 12px;
-            Rectangle {
-                width: 48px;
-                height: 48px;
-                border-radius: 13px;
-                background: @linear-gradient(135deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
-                Rectangle {
-                    width: 4px;
-                    x: 12px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 2px;
-                    background: #FFFFFF;
-                    height: root.eq-high ? 20px : 10px;
-                    animate height { duration: 300ms; easing: ease-in-out; }
-                }
-                Rectangle {
-                    width: 4px;
-                    x: 19px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 2px;
-                    background: #FFFFFF;
-                    height: root.eq-high ? 12px : 19px;
-                    animate height { duration: 300ms; easing: ease-in-out; }
-                }
-                Rectangle {
-                    width: 4px;
-                    x: 26px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 2px;
-                    background: #FFFFFF;
-                    height: root.eq-high ? 24px : 8px;
-                    animate height { duration: 300ms; easing: ease-in-out; }
-                }
-                Rectangle {
-                    width: 4px;
-                    x: 33px;
-                    y: (parent.height - self.height) / 2;
-                    border-radius: 2px;
-                    background: #FFFFFF;
-                    height: root.eq-high ? 14px : 17px;
-                    animate height { duration: 300ms; easing: ease-in-out; }
-                }
-            }
-            VerticalLayout {
-                spacing: 2px;
-                Text { text: "DLYT"; font-size: 24px; font-weight: 700; color: #E7EAF0; }
-                Text { text: "Paste a YouTube link. Download starts automatically."; color: #AAB1C3; wrap: word-wrap; }
-            }
-            Rectangle { horizontal-stretch: 1; background: transparent; }
-            Text {
-                text: root.running ? "\u{25CF} working" : "\u{25CB} ready";
-                color: root.running ? #2BD9A9 : #8F98AD;
-                font-size: 11px;
-                height: 48px;
-                vertical-alignment: center;
-                opacity: root.running ? (root.eq-high ? 1.0 : 0.55) : 1.0;
-                animate color { duration: 200ms; }
-                animate opacity { duration: 300ms; }
-            }
-        }
-
-        if root.update-available: Rectangle {
-            background: @linear-gradient(120deg, #1E2E49 0%, #14313F 100%);
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: #35648C;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 8px;
-                Text {
-                    text: root.update-text;
-                    color: #E7EAF0;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    Button { text: "Update now"; primary: true; clicked => { root.update-now(); } }
-                    Button { text: "Later"; clicked => { root.update-dismiss(); } }
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            LineEdit {
-                horizontal-stretch: 1;
-                text <=> url;
-                placeholder-text: "Paste YouTube video or playlist link here...";
-                enabled: !root.running && !root.playlist-prompt;
-                accepted => { root.start-download(); }
-                edited(text) => { root.url-edited(text); }
-            }
-            if root.url != "": Button {
-                text: "Clear";
-                enabled: !root.running;
-                clicked => { root.url = ""; }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Text { text: "Format:"; color: #8F98AD; font-size: 12px; vertical-alignment: center; }
-            Button {
-                text: "MP3";
-                primary: !root.format-flac;
-                enabled: !root.running;
-                clicked => { root.format-flac = false; }
-            }
-            Button {
-                text: "FLAC";
-                primary: root.format-flac;
-                enabled: !root.running;
-                clicked => { root.format-flac = true; }
-            }
-            Button {
-                text: "Open downloads folder";
-                clicked => { root.open-downloads(); }
-            }
-        }
-
-        if root.playlist-prompt: Rectangle {
-            background: @linear-gradient(120deg, #1D2340 0%, #152A3A 100%);
-            border-radius: 10px;
-            border-width: 1px;
-            border-color: #3A4A73;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 8px;
-                Text {
-                    text: "Playlist detected. Download the current track or the whole playlist?";
-                    color: #E7EAF0;
-                    wrap: word-wrap;
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: start;
-                    Button { text: "Current track"; primary: true; clicked => { root.playlist-choice(0); } }
-                    Button { text: "Whole playlist"; clicked => { root.playlist-choice(1); } }
-                    Button { text: "Cancel"; clicked => { root.playlist-choice(2); } }
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: start;
-            if root.running: Button {
-                text: "Cancel";
-                clicked => { root.cancel(); }
-            }
-        }
-
-        Rectangle {
-            height: 8px;
-            border-radius: 4px;
-            background: #222A3F;
-            clip: true;
-            Rectangle {
-                height: 100%;
-                border-radius: 4px;
-                width: parent.width * root.progress / 100;
-                background: @linear-gradient(90deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
-                animate width { duration: 280ms; easing: ease-out; }
-            }
-            if root.running && root.progress <= 0: Rectangle {
-                width: parent.width * 0.35;
-                height: 100%;
-                background: rgba(255, 255, 255, 0.16);
-                x: root.shimmer ? parent.width * 0.65 : 0px;
-                animate x { duration: 900ms; easing: ease-in-out; }
-            }
-        }
-
-        ScrollView { vertical-stretch: 1; min-height: 40px;
-            Text { text: root.status; color: #AAB1C3; wrap: word-wrap; }
-        }
-    }
-}
+﻿import { Button, ScrollView, CheckBox } from "std-widgets.slint";
 
 export struct PlaylistItem {
     index: int,
@@ -237,109 +7,28 @@ export struct PlaylistItem {
     selected: bool,
 }
 
-export component PlaylistWindow inherits Window {
-    title: "DLYT — Select Playlist Tracks";
-    preferred-width: 700px;
-    min-width: 700px;
-    max-width: 700px;
-    preferred-height: 540px;
-    min-height: 540px;
-    max-height: 540px;
-    background: #121623;
-
-    in property <string> playlist-title: "Playlist";
-    in property <string> summary: "";
-    in-out property <[PlaylistItem]> items: [];
-
-    callback toggle(int, bool);
-    callback select-all();
-    callback select-none();
-    callback accept();
-    callback cancel();
-
-    VerticalLayout {
-        padding: 16px;
-        spacing: 10px;
-
-        Text { text: "Select tracks to download"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
-        Rectangle {
-            width: 120px;
-            height: 3px;
-            border-radius: 2px;
-            background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%);
-        }
-        Text { text: root.playlist-title; color: #D4D9E6; font-size: 14px; wrap: word-wrap; }
-        Text { text: root.summary; color: #AAB1C3; wrap: word-wrap; }
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: start;
-            Button { text: "Select all"; clicked => { root.select-all(); } }
-            Button { text: "Select none"; clicked => { root.select-none(); } }
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-            background: #171C2A;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: #2A3145;
-            ScrollView {
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
-                    for item[i] in root.items: Rectangle {
-                        background: item.selected ? #1E2A3D : transparent;
-                        border-radius: 6px;
-                        animate background { duration: 160ms; }
-                        HorizontalLayout {
-                            padding: 8px;
-                            spacing: 10px;
-                            CheckBox {
-                                checked: item.selected;
-                                toggled => { root.toggle(i, self.checked); }
-                            }
-                            Text {
-                                text: item.index + ".";
-                                width: 42px;
-                                color: #8F98AD;
-                                vertical-alignment: center;
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 2px;
-                                Text { text: item.title; color: #E7EAF0; wrap: word-wrap; }
-                                if item.subtitle != "": Text {
-                                    text: item.subtitle;
-                                    color: #9AA3B8;
-                                    font-size: 11px;
-                                    wrap: word-wrap;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            Button { text: "Cancel"; clicked => { root.cancel(); } }
-            Button { text: "Download selected"; primary: true; clicked => { root.accept(); } }
-        }
-    }
-}
-
 export struct CandidateItem {
     label: string,
     badge: string,
     tier: int,
 }
 
+// state: 0 waiting, 1 downloading, 2 needs your check, 3 done, 4 failed,
+// 5 cancelled, 6 choose playlist tracks
+export struct QueueRow {
+    id: int,
+    title: string,
+    subtitle: string,
+    state: int,
+    progress: int,
+    selected: bool,
+}
+
 component FieldLineEdit inherits Rectangle {
     in-out property <string> text: "";
     in property <string> hint: "";
+    callback edited(string);
+    callback accepted();
 
     min-width: 24px;
     min-height: 26px;
@@ -374,6 +63,8 @@ component FieldLineEdit inherits Rectangle {
         single-line: true;
         color: #E7EAF0;
         font-size: 13px;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(); }
         cursor-position-changed(cursor-position) => {
             if cursor-position.x + self.computed_x < 0px {
                 self.computed_x = -cursor-position.x;
@@ -458,15 +149,127 @@ component CandidateRow inherits Rectangle {
     }
 }
 
-export component ReviewWindow inherits Window {
-    title: "DLYT — Review Metadata";
-    preferred-width: 940px;
-    min-width: 940px;
-    max-width: 940px;
-    preferred-height: 820px;
-    min-height: 820px;
-    max-height: 820px;
+component QueueRowCard inherits Rectangle {
+    in property <QueueRow> qrow;
+    callback clicked();
+    callback cancel-clicked();
+    callback retry-clicked();
+    callback remove-clicked();
+    callback open-clicked();
+
+    height: 60px;
+    clip: true;
+    border-radius: 8px;
+    border-width: root.qrow.selected ? 1px : 1px;
+    border-color: root.qrow.selected ? #5DADE2 : #232B40;
+    background: root.qrow.selected ? #1C2A42 : #161C2A;
+    animate background { duration: 160ms; }
+    animate border-color { duration: 160ms; }
+
+    tap-area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding: 8px;
+        spacing: 8px;
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                background: root.qrow.state == 3 ? #2BD9A9 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 2 || root.qrow.state == 6 ? #D99A26 : root.qrow.state == 1 ? #4F7CFF : root.qrow.state == 5 ? #3A4358 : #5B6B82;
+                animate background { duration: 200ms; }
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text {
+                text: root.qrow.title;
+                color: #E7EAF0;
+                font-size: 12px;
+                font-weight: root.qrow.selected ? 700 : 400;
+            }
+            Text {
+                text: root.qrow.subtitle;
+                color: root.qrow.state == 2 || root.qrow.state == 6 ? #D99A26 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 3 ? #2BD9A9 : #8F98AD;
+                font-size: 11px;
+            }
+            if root.qrow.state == 1: Rectangle {
+                height: 3px;
+                border-radius: 2px;
+                background: #222A3F;
+                Rectangle {
+                    height: 100%;
+                    x: 0px;
+                    border-radius: 2px;
+                    width: parent.width * root.qrow.progress / 100;
+                    background: @linear-gradient(90deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
+                    animate width { duration: 280ms; easing: ease-out; }
+                }
+            }
+        }
+
+        if root.qrow.state == 0 || root.qrow.state == 1: Button {
+            text: "Cancel";
+            clicked => { root.cancel-clicked(); }
+        }
+        if root.qrow.state == 4 || root.qrow.state == 5: Button {
+            text: "Retry";
+            clicked => { root.retry-clicked(); }
+        }
+        if root.qrow.state == 3: Button {
+            text: "Open";
+            clicked => { root.open-clicked(); }
+        }
+        if root.qrow.state == 3 || root.qrow.state == 4 || root.qrow.state == 5: Button {
+            text: "Remove";
+            clicked => { root.remove-clicked(); }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "DLYT";
+    icon: @image-url("../../icon.ico");
+    // Fixed-size window: equal min/max/preferred constraints make Slint's
+    // winit backend treat the window as non-resizable (no maximise button).
+    preferred-width: 980px;
+    min-width: 980px;
+    max-width: 980px;
+    preferred-height: 660px;
+    min-height: 660px;
+    max-height: 660px;
     background: #121623;
+
+    in-out property <string> url: "";
+    in-out property <string> status: "Paste a YouTube link to begin.";
+    in-out property <bool> running: false;
+    in-out property <bool> format-flac: false;
+    in-out property <bool> skip-existing: false;
+    in property <bool> update-available: false;
+    in property <string> update-text: "";
+    in-out property <bool> eq-high: false;
+
+    in property <[QueueRow]> queue-rows: [];
+    in property <string> queue-summary: "No downloads yet.";
+    in-out property <int> selected-row-id: -1;
+    in property <int> detail-state: -1;
+    in property <int> detail-progress: 0;
+    in property <string> detail-title: "";
+    in property <string> detail-subtitle: "";
+    in property <string> detail-message: "";
+    in property <string> detail-output: "";
+
+    in property <bool> has-review: false;
+    in property <bool> has-playlist-pick: false;
+    in-out property <int> review-item-id: -1;
+    in-out property <bool> show-details: false;
 
     in property <[CandidateItem]> candidates;
     in property <string> original-title;
@@ -500,47 +303,288 @@ export component ReviewWindow inherits Window {
     in-out property <string> source-field: "";
     in-out property <string> comment-field: "";
 
+    in property <string> playlist-title: "Playlist";
+    in property <string> playlist-summary: "";
+    in-out property <[PlaylistItem]> playlist-items: [];
+
+    callback add-url();
+    callback url-edited(string);
+    callback row-clicked(int);
+    callback row-cancel(int);
+    callback row-retry(int);
+    callback row-remove(int);
+    callback row-open(int);
+    callback clear-completed();
+    callback open-downloads();
+    callback open-selected();
+    callback retry-selected();
+    callback cancel-selected();
+    callback remove-selected();
+    callback update-now();
+    callback update-dismiss();
     callback select(int);
-    callback accept();
-    callback cancel();
+    callback review-accept();
+    callback review-recommended();
+    callback review-skip();
     callback source-hint();
+    callback pl-toggle(int, bool);
+    callback pl-select-all();
+    callback pl-select-none();
+    callback pl-accept();
+    callback pl-cancel();
 
-    VerticalLayout {
-        padding: 12px;
-        spacing: 6px;
+    Timer {
+        interval: 460ms;
+        running: true;
+        triggered => { root.eq-high = !root.eq-high; }
+    }
 
-        Text { text: "Review Metadata"; font-size: 20px; font-weight: 700; color: #E7EAF0; }
-        Rectangle {
-            width: 120px;
-            height: 3px;
-            border-radius: 2px;
-            background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%);
-        }
-        Text { text: "Source: " + root.original-title + "\nParsed: " + root.original-parsed; color: #AAB1C3; wrap: word-wrap; }
+    HorizontalLayout {
+        padding: 14px;
+        spacing: 12px;
 
-        HorizontalLayout {
-            spacing: 12px;
-            vertical-stretch: 1;
+        // ---- Left column: input + queue ----
+        VerticalLayout {
+            preferred-width: 430px;
+            min-width: 430px;
+            max-width: 430px;
+            horizontal-stretch: 0;
+            spacing: 10px;
 
-            Rectangle {
-                preferred-width: 300px;
-                horizontal-stretch: 0;
-                background: @linear-gradient(180deg, #1A2133 0%, #141926 100%);
-                border-radius: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                Rectangle {
+                    width: 42px;
+                    height: 42px;
+                    border-radius: 12px;
+                    background: @linear-gradient(135deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
+                    Rectangle {
+                        width: 4px;
+                        x: 10px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 2px;
+                        background: #FFFFFF;
+                        height: root.eq-high ? 17px : 9px;
+                        animate height { duration: 300ms; easing: ease-in-out; }
+                    }
+                    Rectangle {
+                        width: 4px;
+                        x: 17px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 2px;
+                        background: #FFFFFF;
+                        height: root.eq-high ? 10px : 16px;
+                        animate height { duration: 300ms; easing: ease-in-out; }
+                    }
+                    Rectangle {
+                        width: 4px;
+                        x: 24px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 2px;
+                        background: #FFFFFF;
+                        height: root.eq-high ? 20px : 7px;
+                        animate height { duration: 300ms; easing: ease-in-out; }
+                    }
+                }
+                VerticalLayout {
+                    spacing: 1px;
+                    Text { text: "DLYT"; font-size: 22px; font-weight: 700; color: #E7EAF0; }
+                    Text {
+                        text: root.running ? "\u{25CF} downloading" : "\u{25CB} ready";
+                        color: root.running ? #2BD9A9 : #8F98AD;
+                        font-size: 11px;
+                        opacity: root.running ? (root.eq-high ? 1.0 : 0.55) : 1.0;
+                        animate color { duration: 200ms; }
+                        animate opacity { duration: 300ms; }
+                    }
+                }
+            }
+
+            if root.update-available: Rectangle {
+                background: @linear-gradient(120deg, #1E2E49 0%, #14313F 100%);
+                border-radius: 10px;
                 border-width: 1px;
-                border-color: #2A3145;
+                border-color: #35648C;
                 VerticalLayout {
                     padding: 10px;
                     spacing: 8px;
-                    Text { text: "Candidates"; color: #E7EAF0; font-weight: 600; }
-                    Text {
-                        text: "Pick the correct match, then adjust fields if needed. The highlighted row is selected.";
-                        color: #98A2B7;
-                        font-size: 11px;
+                    Text { text: root.update-text; color: #E7EAF0; wrap: word-wrap; font-size: 12px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: "Update now"; primary: true; clicked => { root.update-now(); } }
+                        Button { text: "Later"; clicked => { root.update-dismiss(); } }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                FieldLineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.url;
+                    hint: "Paste a YouTube link, then just wait for it to queue…";
+                    accepted => { root.add-url(); }
+                    edited(text) => { root.url-edited(text); }
+                }
+                if root.url != "": Button {
+                    text: "Clear";
+                    clicked => { root.url = ""; }
+                }
+                Button {
+                    text: "Add";
+                    primary: true;
+                    clicked => { root.add-url(); }
+                }
+            }
+            Text {
+                text: "Downloads start automatically. You can paste more links while others are downloading.";
+                color: #8F98AD;
+                font-size: 11px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text { text: "Format:"; color: #8F98AD; font-size: 12px; vertical-alignment: center; }
+                Button { text: "MP3"; primary: !root.format-flac; clicked => { root.format-flac = false; } }
+                Button { text: "FLAC"; primary: root.format-flac; clicked => { root.format-flac = true; } }
+                Button { text: "Open downloads"; clicked => { root.open-downloads(); } }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                CheckBox {
+                    text: "Skip tracks already downloaded";
+                    checked: root.skip-existing;
+                    toggled => { root.skip-existing = self.checked; }
+                }
+            }
+
+            Text { text: root.status; color: #AAB1C3; wrap: word-wrap; font-size: 11px; }
+
+            Rectangle {
+                vertical-stretch: 1;
+                background: #141926;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: #232B40;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    if root.queue-rows.length == 0: Text {
+                        text: "No downloads yet.\nPaste a link above — it will appear here with its progress.";
+                        color: #8F98AD;
                         wrap: word-wrap;
+                        font-size: 12px;
                     }
                     ScrollView {
                         vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 6px;
+                            for qrow in root.queue-rows: QueueRowCard {
+                                qrow: qrow;
+                                clicked => { root.row-clicked(qrow.id); }
+                                cancel-clicked => { root.row-cancel(qrow.id); }
+                                retry-clicked => { root.row-retry(qrow.id); }
+                                remove-clicked => { root.row-remove(qrow.id); }
+                                open-clicked => { root.row-open(qrow.id); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.queue-summary;
+                    color: #8F98AD;
+                    font-size: 11px;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Button { text: "Clear finished"; clicked => { root.clear-completed(); } }
+            }
+        }
+
+        // ---- Right column: detail / review / playlist pick ----
+        Rectangle {
+            preferred-width: 510px;
+            min-width: 510px;
+            max-width: 510px;
+            horizontal-stretch: 1;
+            background: #171C2A;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #2A3145;
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                if root.has-playlist-pick: VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    Text { text: "Choose tracks to download"; font-size: 18px; font-weight: 700; color: #E7EAF0; }
+                    Text { text: root.playlist-title; color: #D4D9E6; font-size: 13px; wrap: word-wrap; }
+                    Text { text: root.playlist-summary; color: #AAB1C3; wrap: word-wrap; font-size: 12px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: "Select all"; clicked => { root.pl-select-all(); } }
+                        Button { text: "Select none"; clicked => { root.pl-select-none(); } }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        background: #12182A;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #232B40;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 4px;
+                                for item[i] in root.playlist-items: Rectangle {
+                                    background: item.selected ? #1E2A3D : transparent;
+                                    border-radius: 6px;
+                                    animate background { duration: 160ms; }
+                                    HorizontalLayout {
+                                        padding: 8px;
+                                        spacing: 10px;
+                                        CheckBox {
+                                            checked: item.selected;
+                                            toggled => { root.pl-toggle(i, self.checked); }
+                                        }
+                                        Text { text: item.index + "."; width: 40px; color: #8F98AD; vertical-alignment: center; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+                                            Text { text: item.title; color: #E7EAF0; wrap: word-wrap; font-size: 12px; }
+                                            if item.subtitle != "": Text { text: item.subtitle; color: #9AA3B8; font-size: 10px; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: "Cancel playlist"; clicked => { root.pl-cancel(); } }
+                        Button { text: "Download selected"; primary: true; clicked => { root.pl-accept(); } }
+                    }
+                }
+
+                if root.has-review: VerticalLayout {
+                    spacing: 6px;
+                    Text { text: "Check the details"; font-size: 18px; font-weight: 700; color: #E7EAF0; }
+                    Rectangle { width: 120px; height: 3px; border-radius: 2px; background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%); }
+                    Text { text: "We found a few possible matches. Pick the best one — edit anything if needed, then continue. The highlighted row is selected."; color: #AAB1C3; wrap: word-wrap; font-size: 12px; }
+                    Text { text: "Source: " + root.original-title + "\nParsed: " + root.original-parsed; color: #98A2B7; wrap: word-wrap; font-size: 11px; }
+                    ScrollView {
+                        preferred-height: 108px;
+                        vertical-stretch: 0;
                         VerticalLayout {
                             alignment: start;
                             spacing: 6px;
@@ -550,155 +594,145 @@ export component ReviewWindow inherits Window {
                                 tier: candidate.tier;
                                 active: index == root.selected;
                                 clicked => { root.selected = index; root.select(index); }
-                                double-clicked => { root.selected = index; root.select(index); root.accept(); }
+                                double-clicked => { root.selected = index; root.select(index); root.review-accept(); }
                             }
                         }
                     }
-                    Button {
-                        text: "Use source hints (no provider match)";
-                        clicked => { root.source-hint(); }
-                    }
-                }
-            }
-
-            Rectangle {
-                horizontal-stretch: 1;
-                background: #171C2A;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #2A3145;
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 6px;
-                    Text { text: "Metadata fields"; color: #E7EAF0; font-weight: 600; }
-
                     HorizontalLayout {
                         spacing: 8px;
-                        Field { label: "Title"; value <=> root.title-field; horizontal-stretch: 1; }
-                        Field { label: "Artist"; value <=> root.artist-field; horizontal-stretch: 1; }
+                        alignment: start;
+                        Button { text: "Use source title hints"; clicked => { root.source-hint(); } }
+                        Button { text: root.show-details ? "Hide recording details" : "Recording details"; clicked => { root.show-details = !root.show-details; } }
                     }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Album"; value <=> root.album-field; horizontal-stretch: 1; }
-                        Field { label: "Album artist"; value <=> root.album-artist-field; horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Release date"; hint: "YYYY-MM-DD"; value <=> root.release-date-field; horizontal-stretch: 2; }
-                        Field { label: "Year"; value <=> root.year-field; horizontal-stretch: 1; }
-                        Field { label: "Genre"; value <=> root.genre-field; horizontal-stretch: 2; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Track #"; value <=> root.track-number-field; horizontal-stretch: 1; }
-                        Field { label: "Track total"; value <=> root.track-total-field; horizontal-stretch: 1; }
-                        Field { label: "Disc #"; value <=> root.disc-number-field; horizontal-stretch: 1; }
-                        Field { label: "Disc total"; value <=> root.disc-total-field; horizontal-stretch: 1; }
-                        Field { label: "ISRC"; value <=> root.isrc-field; horizontal-stretch: 2; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Composer"; value <=> root.composer-field; horizontal-stretch: 1; }
-                        Field { label: "Label"; value <=> root.label-field; horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Copyright"; value <=> root.copyright-field; horizontal-stretch: 3; }
-                        Field { label: "BPM"; value <=> root.bpm-field; horizontal-stretch: 1; }
-                        Field { label: "Key"; value <=> root.key-field; horizontal-stretch: 1; }
-                    }
-                    HorizontalLayout {
-                        spacing: 8px;
-                        Field { label: "Remixer"; value <=> root.remixer-field; horizontal-stretch: 1; }
-                        Field { label: "Source URL / ID"; value <=> root.source-field; horizontal-stretch: 1; }
-                    }
-                    Field { label: "Lyrics"; hint: "Leave as-is or paste lyrics"; value <=> root.lyrics-field; }
-                    Field { label: "Comment"; value <=> root.comment-field; }
-                }
-            }
-        }
-
-        Rectangle {
-            background: #171C2A;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: #2A3145;
-            VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    Text { text: root.artwork-available ? "Artwork: available" : "Artwork: none"; color: #AAB1C3; vertical-alignment: center; }
-                    LineEdit { horizontal-stretch: 1; text <=> root.artwork-path; placeholder-text: "Optional artwork image path (leave blank to keep, '-' to clear)"; }
-                }
-                Text { text: "Selection: " + root.selected-details; color: #98A2B7; wrap: word-wrap; font-size: 11px; }
-            }
-        }
-
-        HorizontalLayout {
-            spacing: 12px;
-            height: 62px;
-            Rectangle {
-                horizontal-stretch: 1;
-                background: #171C2A;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #2A3145;
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
-                    Text { text: "Conflicts"; color: #E7EAF0; font-size: 12px; font-weight: 600; }
                     ScrollView {
                         vertical-stretch: 1;
                         VerticalLayout {
                             alignment: start;
-                            spacing: 0px;
-                            Text {
-                                text: root.conflicts;
-                                color: #C8CEDC;
-                                wrap: word-wrap;
-                                font-size: 11px;
-                                horizontal-alignment: left;
-                                vertical-alignment: top;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { label: "Title"; value <=> root.title-field; horizontal-stretch: 1; }
+                                Field { label: "Artist"; value <=> root.artist-field; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { label: "Remixer"; value <=> root.remixer-field; horizontal-stretch: 1; }
+                                Field { label: "Album"; value <=> root.album-field; horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { label: "Album artist"; value <=> root.album-artist-field; horizontal-stretch: 1; }
+                                Field { label: "Genre"; value <=> root.genre-field; horizontal-stretch: 1; }
+                            }
+                            if root.show-details: VerticalLayout {
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Field { label: "Release date"; hint: "YYYY-MM-DD"; value <=> root.release-date-field; horizontal-stretch: 2; }
+                                    Field { label: "Year"; value <=> root.year-field; horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Field { label: "Track #"; value <=> root.track-number-field; horizontal-stretch: 1; }
+                                    Field { label: "Track total"; value <=> root.track-total-field; horizontal-stretch: 1; }
+                                    Field { label: "Disc #"; value <=> root.disc-number-field; horizontal-stretch: 1; }
+                                    Field { label: "Disc total"; value <=> root.disc-total-field; horizontal-stretch: 1; }
+                                    Field { label: "ISRC"; value <=> root.isrc-field; horizontal-stretch: 2; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Field { label: "Composer"; value <=> root.composer-field; horizontal-stretch: 1; }
+                                    Field { label: "Label"; value <=> root.label-field; horizontal-stretch: 1; }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Field { label: "Copyright"; value <=> root.copyright-field; horizontal-stretch: 3; }
+                                    Field { label: "BPM"; value <=> root.bpm-field; horizontal-stretch: 1; }
+                                    Field { label: "Key"; value <=> root.key-field; horizontal-stretch: 1; }
+                                }
+                                Field { label: "Source URL / ID"; value <=> root.source-field; }
+                                Field { label: "Lyrics"; hint: "Leave as-is or paste lyrics"; value <=> root.lyrics-field; }
+                                Field { label: "Comment"; value <=> root.comment-field; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text { text: root.artwork-available ? "Artwork: available" : "Artwork: none"; color: #AAB1C3; vertical-alignment: center; font-size: 11px; }
+                                    FieldLineEdit { horizontal-stretch: 1; text <=> root.artwork-path; hint: "Artwork image path (blank = keep, - = clear)"; }
+                                }
+                                Text { text: "Selection: " + root.selected-details; color: #98A2B7; wrap: word-wrap; font-size: 11px; }
+                                Text { text: "Notes:\n" + root.conflicts; color: #C8CEDC; wrap: word-wrap; font-size: 11px; }
+                                Text { text: "Where this came from:\n" + root.provenance; color: #C8CEDC; wrap: word-wrap; font-size: 11px; }
                             }
                         }
                     }
-                }
-            }
-            Rectangle {
-                horizontal-stretch: 1;
-                background: #171C2A;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: #2A3145;
-                VerticalLayout {
-                    padding: 8px;
-                    spacing: 4px;
-                    Text { text: "Provenance"; color: #E7EAF0; font-size: 12px; font-weight: 600; }
-                    ScrollView {
-                        vertical-stretch: 1;
-                        VerticalLayout {
-                            alignment: start;
-                            spacing: 0px;
-                            Text {
-                                text: root.provenance;
-                                color: #C8CEDC;
-                                wrap: word-wrap;
-                                font-size: 11px;
-                                horizontal-alignment: left;
-                                vertical-alignment: top;
-                            }
-                        }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        Button { text: "Skip track"; clicked => { root.review-skip(); } }
+                        Button { text: "Use recommended"; clicked => { root.review-recommended(); } }
+                        Button { text: "Use my selection"; primary: true; clicked => { root.review-accept(); } }
                     }
                 }
-            }
-        }
 
-        HorizontalLayout {
-            spacing: 8px;
-            alignment: end;
-            Button { text: "Cancel (keep recommended)"; clicked => { root.cancel(); } }
-            Button { text: "Use selection"; primary: true; clicked => { root.accept(); } }
+                if !root.has-review && !root.has-playlist-pick: VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    if root.selected-row-id < 0: VerticalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Text { text: "How it works"; font-size: 18px; font-weight: 700; color: #E7EAF0; }
+                        Rectangle { width: 120px; height: 3px; border-radius: 2px; background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%); }
+                        Text { text: "1. Paste a YouTube link on the left — it starts automatically.\n2. Paste more links while downloads run; up to two run at once.\n3. If a match needs checking, it appears here.\n4. Finished tracks can be opened from the list."; color: #C8CEDC; wrap: word-wrap; font-size: 13px; }
+                    }
+                    if root.selected-row-id >= 0: VerticalLayout {
+                        alignment: start;
+                        spacing: 8px;
+                        Text { text: root.detail-title; font-size: 18px; font-weight: 700; color: #E7EAF0; wrap: word-wrap; }
+                        Text {
+                            text: root.detail-subtitle;
+                            color: root.detail-state == 4 ? #E5534B : root.detail-state == 3 ? #2BD9A9 : #AAB1C3;
+                            wrap: word-wrap;
+                            font-size: 12px;
+                        }
+                        if root.detail-state == 1: Rectangle {
+                            height: 8px;
+                            border-radius: 4px;
+                            background: #222A3F;
+                            clip: true;
+                            Rectangle {
+                                height: 100%;
+                                x: 0px;
+                                border-radius: 4px;
+                                width: parent.width * root.detail-progress / 100;
+                                background: @linear-gradient(90deg, #7C5CFF 0%, #4F7CFF 55%, #00C2FF 100%);
+                                animate width { duration: 280ms; easing: ease-out; }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: #12182A;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: #232B40;
+                            ScrollView {
+                                VerticalLayout {
+                                    padding: 10px;
+                                    alignment: start;
+                                    Text { text: root.detail-message; color: #C8CEDC; wrap: word-wrap; font-size: 12px; }
+                                }
+                            }
+                        }
+                        if root.detail-output != "": Text { text: root.detail-output; color: #8F98AD; wrap: word-wrap; font-size: 11px; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            if root.detail-state == 3: Button { text: "Open file"; primary: true; clicked => { root.open-selected(); } }
+                            if root.detail-state == 4 || root.detail-state == 5: Button { text: "Retry"; primary: true; clicked => { root.retry-selected(); } }
+                            if root.detail-state == 0 || root.detail-state == 1: Button { text: "Cancel download"; clicked => { root.cancel-selected(); } }
+                            if root.detail-state == 3 || root.detail-state == 4 || root.detail-state == 5: Button { text: "Remove"; clicked => { root.remove-selected(); } }
+                        }
+                    }
+                }
+            }
         }
     }
 }

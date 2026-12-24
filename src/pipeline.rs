@@ -375,11 +375,16 @@ pub async fn process_single_video_report(
     }
 
     // Preserve real album/disc/track numbering when known; playlist ordering is only a fallback.
+    // Derived version candidates deliberately cleared track/disc numbers;
+    // don't refill them from playlist position.
     if let Some(index) = options.playlist_index.filter(|x| *x > 0) {
-        if meta.track_number.trim().is_empty() {
+        if meta.track_number.trim().is_empty()
+            && !meta.provenance.contains_key("derived_from_original")
+        {
             meta.track_number = index.to_string();
         }
         if meta.track_total.trim().is_empty()
+            && !meta.provenance.contains_key("derived_from_original")
             && let Some(total) = options.playlist_total.filter(|x| *x > 0)
         {
             meta.track_total = total.to_string();

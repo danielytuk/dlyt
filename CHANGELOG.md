@@ -5,6 +5,24 @@ All notable changes to DLYT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-24
+
+### Added
+
+- Redesigned the GUI as a single two-column window with a download queue. Paste a link and it starts automatically; more links can be pasted and queued while downloads run (up to two at a time), each with its own progress, Cancel, Retry, and Open actions — no more waiting for one download to finish before adding the next.
+- Playlist track selection and metadata review now happen inline in the window's right-hand panel (with plain-words states such as "Needs your check"), instead of separate popup windows. Review shows the common fields first, with recording details (ISRC, track/disc numbers, composer, label, lyrics, provenance) behind a collapsible section.
+- Added a "Skip tracks already downloaded" option to the GUI.
+- When a source title declares a remix or other version but no provider has that exact version, DLYT now derives a candidate from a confident match of the original song: the version suffix and remixer come from the source title, most descriptive metadata (artist, genre, composer, artwork) is inherited, and recording-specific identity from the original (ISRC, provider IDs, barcode-style fields, album/track/disc numbers) is cleared. Confident derived matches save directly; weaker ones open review with the derived candidate pre-selected.
+
+### Changed
+
+- The GUI is now one fixed-size 980×660 window (still non-resizable, no maximise button). The separate playlist and review windows are gone.
+- Watch links that also carry a playlist parameter now queue the current track directly in the GUI instead of prompting; paste a playlist-only link to choose tracks.
+
+### Fixed
+
+- Closing the metadata review window no longer leaves the GUI stuck: previously the close button (X) never resolved the pending review, so the download hung and the window stayed locked. Review is inline now, and "Use recommended" (or closing) resolves it with the recommended candidate while other queued downloads continue.
+
 ## [1.3.0] - 2026-12-23
 
 ### Added
@@ -92,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.
 - Optimized streamed writes with buffered output and reused MP3 encoder buffers.
 
+[1.4.0]: https://github.com/danielytuk/dlyt/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/danielytuk/dlyt/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/danielytuk/dlyt/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/danielytuk/dlyt/compare/v1.0.0...v1.1.0

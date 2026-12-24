@@ -63,6 +63,8 @@ dlyt gui
 
 Running `dlyt` with no arguments launches the GUI when the `gui` feature is compiled.
 
+The GUI is a single fixed-size two-column window: paste a YouTube link on the left and the download starts automatically, with up to two downloads running at once. More links can be pasted and queued while downloads run; each queued item shows its own progress and has Cancel/Retry/Open actions. Selecting a playlist link or a track that needs a metadata check shows the track checklist or review form in the right-hand panel — no separate popup windows. A watch link that also carries a playlist parameter queues the current track only; paste a playlist-only link (`/playlist?list=…`) to choose tracks.
+
 ## Common tasks
 
 ### Download a video or short
@@ -173,7 +175,7 @@ A match auto-fills when confidence is at least `0.80` with no blocking conflicts
 
 DLYT never invents unknown fields. Conflicting version/identity evidence blocks or lowers confidence; explicit user edits in review take precedence. Artwork and lyrics lookups for a selected candidate run concurrently and are nonfatal. Shazam or provider failures are reported in diagnostics without stopping title-based fallback.
 
-Review mode (`--review`, or the GUI when confirmation is needed) shows ranked candidates, scores, provenance, conflicts, and editable fields. Confirmed corrections feed the local learning store; automatic unreviewed matches are not treated as confirmations.
+Review mode (`--review`, or the GUI when confirmation is needed) shows ranked candidates, scores, provenance, conflicts, and editable fields. Confirmed corrections feed the local learning store; automatic unreviewed matches are not treated as confirmations. When the source title declares a remix/version with no direct provider match, a candidate derived from a confident original-song match is used instead: version suffix and remixer come from the source, descriptive metadata is inherited, and the original recording's ISRC/provider IDs and album/track numbers are cleared so they are not wrongly copied onto the remix.
 
 ## Outputs and checkpoints
 
