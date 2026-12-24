@@ -5,6 +5,12 @@ All notable changes to DLYT are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-24
+
+### Fixed
+
+- Linux build failure from the 1.4.0 GUI rewrite: a needless `return` in the Unix branch of the GUI's open-file helper failed the Linux lint step. Removed so release builds pass again. (1.4.1's release never published due to this; 1.4.2 supersedes it with no other changes.)
+
 ## [1.4.1] - 2026-12-24
 
 ### Fixed
@@ -116,6 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   source.
 - Optimized streamed writes with buffered output and reused MP3 encoder buffers.
 
+[1.4.2]: https://github.com/danielytuk/dlyt/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/danielytuk/dlyt/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/danielytuk/dlyt/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/danielytuk/dlyt/compare/v1.2.0...v1.3.0

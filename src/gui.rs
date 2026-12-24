@@ -1224,7 +1224,6 @@ fn open_file(path: &std::path::Path) {
         if let Some(parent) = path.parent() {
             open_folder(parent);
         }
-        return;
     }
     #[cfg(not(any(windows, target_os = "macos", unix)))]
     {
