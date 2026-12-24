@@ -16,6 +16,7 @@ enum ItemState {
     Downloading,
     NeedsReview,
     PlaylistPick,
+    PlaylistChoice,
     Done,
     Failed,
     Cancelled,
@@ -26,6 +27,20 @@ enum ItemState {
 enum ItemKind {
     Single,
     Playlist,
+    PlaylistChoice,
+}
+
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaylistChoice {
+    Video,
+    Playlist,
+    Cancel,
+}
+
+#[cfg(feature = "gui")]
+struct ChoiceRequest {
+    tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<PlaylistChoice>>>>,
 }
 
 #[cfg(feature = "gui")]
@@ -80,6 +95,7 @@ struct QueueItem {
     output_dir: Option<std::path::PathBuf>,
     review: Option<ReviewRequest>,
     playlist_req: Option<PlaylistRequest>,
+    choice_req: Option<ChoiceRequest>,
 }
 
 #[cfg(feature = "gui")]
@@ -107,6 +123,7 @@ fn state_code(state: ItemState) -> i32 {
         ItemState::Failed => 4,
         ItemState::Cancelled => 5,
         ItemState::PlaylistPick => 6,
+        ItemState::PlaylistChoice => 7,
     }
 }
 
@@ -123,6 +140,7 @@ fn state_sentence(item: &QueueItem) -> String {
         }
         ItemState::NeedsReview => "Needs your check".into(),
         ItemState::PlaylistPick => "Choose tracks".into(),
+        ItemState::PlaylistChoice => "Video or playlist?".into(),
         ItemState::Done => "Done".into(),
         ItemState::Failed => "Failed".into(),
         ItemState::Cancelled => "Cancelled".into(),
@@ -133,6 +151,7 @@ fn state_sentence(item: &QueueItem) -> String {
 fn guess_title(url: &str, kind: ItemKind) -> String {
     match kind {
         ItemKind::Playlist => "Playlist".into(),
+        ItemKind::PlaylistChoice => "Video + playlist link".into(),
         ItemKind::Single => {
             let id = crate::youtube::extract_youtube_id(url);
             if id.is_empty() {
@@ -336,7 +355,12 @@ fn sync_ui(shared: &SharedQueue, weak: &slint::Weak<AppWindow>) {
         let mut parts: Vec<String> = Vec::new();
         let downloading = count(|s| s == ItemState::Downloading);
         let waiting = count(|s| s == ItemState::Waiting);
-        let checking = count(|s| matches!(s, ItemState::NeedsReview | ItemState::PlaylistPick));
+        let checking = count(|s| {
+            matches!(
+                s,
+                ItemState::NeedsReview | ItemState::PlaylistPick | ItemState::PlaylistChoice
+            )
+        });
         let done = count(|s| s == ItemState::Done);
         let failed = count(|s| s == ItemState::Failed);
         if downloading > 0 {
@@ -402,8 +426,10 @@ fn sync_ui(shared: &SharedQueue, weak: &slint::Weak<AppWindow>) {
 
                 let has_review = it.review.is_some();
                 let has_pick = it.playlist_req.is_some();
+                let has_choice = it.choice_req.is_some();
                 app.set_has_review(has_review);
                 app.set_has_playlist_pick(has_pick);
+                app.set_has_playlist_choice(has_choice);
 
                 if has_review {
                     let rev = it.review.as_ref().expect("review present");
@@ -485,6 +511,7 @@ fn sync_ui(shared: &SharedQueue, weak: &slint::Weak<AppWindow>) {
                 app.set_detail_progress(0);
                 app.set_has_review(false);
                 app.set_has_playlist_pick(false);
+                app.set_has_playlist_choice(false);
                 app.set_review_item_id(-1);
             }
         }
@@ -523,16 +550,18 @@ fn enqueue_text(
                             | ItemState::Downloading
                             | ItemState::NeedsReview
                             | ItemState::PlaylistPick
+                            | ItemState::PlaylistChoice
                     )
             });
             if duplicate {
                 continue;
             }
             let classified = crate::youtube::classify_youtube_url(&url);
-            let is_playlist = classified.is_playlist
-                && crate::youtube::extract_youtube_id(&url).is_empty()
-                && !crate::youtube::playlist_choice_needed(&url);
-            let kind = if is_playlist {
+            let kind = if crate::youtube::playlist_choice_needed(&url) {
+                // Link identifies both a video and a playlist: ask first.
+                ItemKind::PlaylistChoice
+            } else if classified.is_playlist && crate::youtube::extract_youtube_id(&url).is_empty()
+            {
                 ItemKind::Playlist
             } else {
                 ItemKind::Single
@@ -559,6 +588,7 @@ fn enqueue_text(
                 output_dir: None,
                 review: None,
                 playlist_req: None,
+                choice_req: None,
             });
             st.selected_id = Some(id);
             added += 1;
@@ -682,6 +712,7 @@ fn finish_review_recommended(shared: &SharedQueue, weak: &slint::Weak<AppWindow>
 fn cancel_item(shared: &SharedQueue, weak: &slint::Weak<AppWindow>, id: u64) {
     let mut review_tx = None;
     let mut playlist_tx = None;
+    let mut choice_tx = None;
     {
         let mut st = shared.lock().expect("queue lock");
         if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
@@ -691,6 +722,9 @@ fn cancel_item(shared: &SharedQueue, weak: &slint::Weak<AppWindow>, id: u64) {
             }
             if let Some(req) = &item.playlist_req {
                 playlist_tx = req.tx.lock().ok().and_then(|mut s| s.take());
+            }
+            if let Some(req) = &item.choice_req {
+                choice_tx = req.tx.lock().ok().and_then(|mut s| s.take());
             }
             if item.state == ItemState::Waiting && !item.started {
                 item.state = ItemState::Cancelled;
@@ -703,6 +737,9 @@ fn cancel_item(shared: &SharedQueue, weak: &slint::Weak<AppWindow>, id: u64) {
     }
     if let Some(tx) = playlist_tx {
         let _ = tx.send(None);
+    }
+    if let Some(tx) = choice_tx {
+        let _ = tx.send(PlaylistChoice::Cancel);
     }
     sync_ui(shared, weak);
 }
@@ -729,6 +766,7 @@ fn retry_item(
             item.cancellation = Arc::new(AtomicBool::new(false));
             item.review = None;
             item.playlist_req = None;
+            item.choice_req = None;
         }
     }
     sync_ui(shared, weak);
@@ -748,6 +786,212 @@ fn remove_item(shared: &SharedQueue, weak: &slint::Weak<AppWindow>, id: u64) {
         }
     }
     sync_ui(shared, weak);
+}
+
+#[cfg(feature = "gui")]
+fn resolve_choice(shared: &SharedQueue, weak: &slint::Weak<AppWindow>, choice: PlaylistChoice) {
+    let tx = {
+        let mut st = shared.lock().expect("queue lock");
+        st.items
+            .iter_mut()
+            .find(|i| i.choice_req.is_some())
+            .and_then(|i| i.choice_req.as_ref())
+            .and_then(|r| r.tx.lock().ok())
+            .and_then(|mut s| s.take())
+    };
+    if let Some(tx) = tx {
+        let _ = tx.send(choice);
+    }
+    sync_ui(shared, weak);
+}
+
+#[cfg(feature = "gui")]
+async fn process_playlist_item(
+    shared_spawn: SharedQueue,
+    weak_spawn: slint::Weak<AppWindow>,
+    id: u64,
+    url: String,
+    format: crate::model::OutputFormat,
+    skip_existing: bool,
+) {
+    let _ = update_item(&shared_spawn, id, |item| {
+        item.message = "Reading playlist…".into();
+    });
+    sync_ui(&shared_spawn, &weak_spawn);
+    match crate::youtube::list_playlist(&url).await {
+        Ok(playlist) if playlist.entries.is_empty() => {
+            fail_item(&shared_spawn, id, "That playlist has no tracks.");
+        }
+        Ok(playlist) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            {
+                let mut st = shared_spawn.lock().expect("queue lock");
+                st.overall_status = "Choose which playlist tracks to download.".into();
+                if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                    item.title = playlist.title.clone();
+                    item.state = ItemState::PlaylistPick;
+                    item.message = "Choose tracks to download".into();
+                    let total = playlist.entries.len();
+                    item.playlist_req = Some(PlaylistRequest {
+                        title: playlist.title.clone(),
+                        selected: vec![true; total],
+                        entries: playlist.entries.clone(),
+                        tx: Arc::new(Mutex::new(Some(tx))),
+                    });
+                }
+                st.selected_id = Some(id);
+            }
+            sync_ui(&shared_spawn, &weak_spawn);
+            let chosen = rx.await.unwrap_or(None);
+            match chosen {
+                Some(entries) if !entries.is_empty() => {
+                    let out_dir = crate::pipeline::playlist_output_dir(
+                        &crate::pipeline::downloads_dir(),
+                        &playlist.title,
+                    );
+                    let total = entries.len() as u32;
+                    let mut st = shared_spawn.lock().expect("queue lock");
+                    if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                        item.state = ItemState::Done;
+                        item.progress = 100;
+                        item.message = format!("Added {total} track(s) to the queue.");
+                        item.playlist_req = None;
+                    }
+                    for (idx, entry) in entries.into_iter().enumerate() {
+                        let cid = st.next_id;
+                        st.next_id += 1;
+                        st.items.push(QueueItem {
+                            id: cid,
+                            url: entry.url.clone(),
+                            title: if entry.title.trim().is_empty() {
+                                format!("Track {}", idx + 1)
+                            } else {
+                                entry.title.clone()
+                            },
+                            kind: ItemKind::Single,
+                            state: ItemState::Waiting,
+                            started: false,
+                            progress: 0,
+                            message: "Queued".into(),
+                            output_path: None,
+                            error: None,
+                            cancellation: Arc::new(AtomicBool::new(false)),
+                            format,
+                            skip_existing,
+                            playlist_index: Some(idx as u32 + 1),
+                            playlist_total: Some(total),
+                            output_dir: Some(out_dir.clone()),
+                            review: None,
+                            playlist_req: None,
+                            choice_req: None,
+                        });
+                    }
+                }
+                _ => {
+                    let _ = update_item(&shared_spawn, id, |item| {
+                        item.state = ItemState::Cancelled;
+                        item.message = "Playlist cancelled".into();
+                        item.playlist_req = None;
+                    });
+                }
+            }
+        }
+        Err(err) => fail_item(&shared_spawn, id, &format!("{err:#}")),
+    }
+}
+
+#[cfg(feature = "gui")]
+#[allow(clippy::too_many_arguments)]
+async fn process_single_item(
+    shared_spawn: SharedQueue,
+    weak_spawn: slint::Weak<AppWindow>,
+    gate_spawn: ReviewGate,
+    id: u64,
+    url: String,
+    format: crate::model::OutputFormat,
+    skip_existing: bool,
+    cancellation: Arc<AtomicBool>,
+    output_dir: Option<std::path::PathBuf>,
+    pl_index: Option<u32>,
+    pl_total: Option<u32>,
+) {
+    let shared_progress = shared_spawn.clone();
+    let weak_progress = weak_spawn.clone();
+    let progress: crate::pipeline::ProgressFn =
+        Arc::new(move |e: crate::pipeline::ProgressEvent| {
+            let _ = update_item(&shared_progress, id, |item| {
+                item.progress = e.overall_percent.min(100) as i32;
+                if !e.message.trim().is_empty() {
+                    item.message = e.message.clone();
+                }
+            });
+            sync_ui(&shared_progress, &weak_progress);
+        });
+    let shared_h = shared_spawn.clone();
+    let weak_h = weak_spawn.clone();
+    let gate_h = gate_spawn.clone();
+    let review_handler: crate::pipeline::ReviewHandler = Arc::new(move |candidates, hints| {
+        let shared_c = shared_h.clone();
+        let weak_c = weak_h.clone();
+        let gate_c = gate_h.clone();
+        Box::pin(async move { review_gate(shared_c, weak_c, gate_c, id, candidates, hints).await })
+    });
+    let options = crate::pipeline::ProcessOptions {
+        output_dir: output_dir
+            .clone()
+            .unwrap_or_else(crate::pipeline::downloads_dir),
+        format,
+        id3_version: crate::model::Id3Version::V23,
+        playlist_index: pl_index,
+        playlist_total: pl_total,
+        review: false,
+        review_handler: Some(review_handler),
+        skip_existing,
+        cancellation: Some(cancellation.clone()),
+        progress: Some(progress),
+        ..Default::default()
+    };
+    match crate::pipeline::process_single_video(&url, options).await {
+        Ok(track) => {
+            let artist = track.meta.artist.trim().to_string();
+            let title = track.meta.title.trim().to_string();
+            let display = if !artist.is_empty() && !title.is_empty() {
+                format!("{artist} - {title}")
+            } else if !title.is_empty() {
+                title
+            } else {
+                guess_title(&url, ItemKind::Single)
+            };
+            let filename = track
+                .output_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| display.clone());
+            {
+                let mut st = shared_spawn.lock().expect("queue lock");
+                st.overall_status = format!("Saved: {filename}");
+            }
+            let output_path = track.output_path.clone();
+            let _ = update_item(&shared_spawn, id, |item| {
+                item.state = ItemState::Done;
+                item.progress = 100;
+                item.message = "Done".into();
+                item.output_path = Some(output_path.clone());
+                item.title = display.clone();
+            });
+        }
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if cancellation.load(Ordering::Relaxed) || msg.contains("skipped: review skipped") {
+                let _ = update_item(&shared_spawn, id, |item| {
+                    item.state = ItemState::Cancelled;
+                    item.message = "Cancelled".into();
+                });
+            } else {
+                fail_item(&shared_spawn, id, &msg);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -798,175 +1042,98 @@ fn try_dispatch(
         rt.spawn(async move {
             match kind {
                 ItemKind::Playlist => {
-                    let _ = update_item(&shared_spawn, id, |item| {
-                        item.message = "Reading playlist…".into();
-                    });
+                    process_playlist_item(
+                        shared_spawn.clone(),
+                        weak_spawn.clone(),
+                        id,
+                        url,
+                        format,
+                        skip_existing,
+                    )
+                    .await;
+                }
+                ItemKind::PlaylistChoice => {
+                    let (tx, rx) = tokio::sync::oneshot::channel::<PlaylistChoice>();
+                    {
+                        let mut st = shared_spawn.lock().expect("queue lock");
+                        st.overall_status =
+                            "This link has a video and a playlist — choose in the right panel."
+                                .into();
+                        if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
+                            item.state = ItemState::PlaylistChoice;
+                            item.message = "Video or whole playlist?".into();
+                            item.choice_req = Some(ChoiceRequest {
+                                tx: Arc::new(Mutex::new(Some(tx))),
+                            });
+                        }
+                        st.selected_id = Some(id);
+                    }
                     sync_ui(&shared_spawn, &weak_spawn);
-                    match crate::youtube::list_playlist(&url).await {
-                        Ok(playlist) if playlist.entries.is_empty() => {
-                            fail_item(&shared_spawn, id, "That playlist has no tracks.");
+                    match rx.await.unwrap_or(PlaylistChoice::Cancel) {
+                        PlaylistChoice::Video => {
+                            let stripped = crate::youtube::strip_playlist_from_watch_url(&url);
+                            let _ = update_item(&shared_spawn, id, |item| {
+                                item.url = stripped.clone();
+                                item.kind = ItemKind::Single;
+                                item.choice_req = None;
+                                item.state = ItemState::Downloading;
+                                item.message = "Starting…".into();
+                            });
+                            process_single_item(
+                                shared_spawn.clone(),
+                                weak_spawn.clone(),
+                                gate_spawn.clone(),
+                                id,
+                                stripped,
+                                format,
+                                skip_existing,
+                                cancellation.clone(),
+                                output_dir.clone(),
+                                pl_index,
+                                pl_total,
+                            )
+                            .await;
                         }
-                        Ok(playlist) => {
-                            let (tx, rx) = tokio::sync::oneshot::channel();
-                            {
-                                let mut st = shared_spawn.lock().expect("queue lock");
-                                st.overall_status =
-                                    "Choose which playlist tracks to download.".into();
-                                if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
-                                    item.title = playlist.title.clone();
-                                    item.state = ItemState::PlaylistPick;
-                                    item.message = "Choose tracks to download".into();
-                                    let total = playlist.entries.len();
-                                    item.playlist_req = Some(PlaylistRequest {
-                                        title: playlist.title.clone(),
-                                        selected: vec![true; total],
-                                        entries: playlist.entries.clone(),
-                                        tx: Arc::new(Mutex::new(Some(tx))),
-                                    });
-                                }
-                                st.selected_id = Some(id);
-                            }
-                            sync_ui(&shared_spawn, &weak_spawn);
-                            let chosen = rx.await.unwrap_or(None);
-                            match chosen {
-                                Some(entries) if !entries.is_empty() => {
-                                    let out_dir = crate::pipeline::playlist_output_dir(
-                                        &crate::pipeline::downloads_dir(),
-                                        &playlist.title,
-                                    );
-                                    let total = entries.len() as u32;
-                                    let mut st = shared_spawn.lock().expect("queue lock");
-                                    if let Some(item) = st.items.iter_mut().find(|i| i.id == id) {
-                                        item.state = ItemState::Done;
-                                        item.progress = 100;
-                                        item.message =
-                                            format!("Added {total} track(s) to the queue.");
-                                        item.playlist_req = None;
-                                    }
-                                    for (idx, entry) in entries.into_iter().enumerate() {
-                                        let cid = st.next_id;
-                                        st.next_id += 1;
-                                        st.items.push(QueueItem {
-                                            id: cid,
-                                            url: entry.url.clone(),
-                                            title: if entry.title.trim().is_empty() {
-                                                format!("Track {}", idx + 1)
-                                            } else {
-                                                entry.title.clone()
-                                            },
-                                            kind: ItemKind::Single,
-                                            state: ItemState::Waiting,
-                                            started: false,
-                                            progress: 0,
-                                            message: "Queued".into(),
-                                            output_path: None,
-                                            error: None,
-                                            cancellation: Arc::new(AtomicBool::new(false)),
-                                            format,
-                                            skip_existing,
-                                            playlist_index: Some(idx as u32 + 1),
-                                            playlist_total: Some(total),
-                                            output_dir: Some(out_dir.clone()),
-                                            review: None,
-                                            playlist_req: None,
-                                        });
-                                    }
-                                }
-                                _ => {
-                                    let _ = update_item(&shared_spawn, id, |item| {
-                                        item.state = ItemState::Cancelled;
-                                        item.message = "Playlist cancelled".into();
-                                        item.playlist_req = None;
-                                    });
-                                }
-                            }
+                        PlaylistChoice::Playlist => {
+                            let _ = update_item(&shared_spawn, id, |item| {
+                                item.choice_req = None;
+                                item.kind = ItemKind::Playlist;
+                                item.state = ItemState::Downloading;
+                            });
+                            process_playlist_item(
+                                shared_spawn.clone(),
+                                weak_spawn.clone(),
+                                id,
+                                url.clone(),
+                                format,
+                                skip_existing,
+                            )
+                            .await;
                         }
-                        Err(err) => fail_item(&shared_spawn, id, &format!("{err:#}")),
+                        PlaylistChoice::Cancel => {
+                            let _ = update_item(&shared_spawn, id, |item| {
+                                item.choice_req = None;
+                                item.state = ItemState::Cancelled;
+                                item.message = "Cancelled".into();
+                            });
+                        }
                     }
                 }
                 ItemKind::Single => {
-                    let shared_progress = shared_spawn.clone();
-                    let weak_progress = weak_spawn.clone();
-                    let progress: crate::pipeline::ProgressFn =
-                        Arc::new(move |e: crate::pipeline::ProgressEvent| {
-                            let _ = update_item(&shared_progress, id, |item| {
-                                item.progress = e.overall_percent.min(100) as i32;
-                                if !e.message.trim().is_empty() {
-                                    item.message = e.message.clone();
-                                }
-                            });
-                            sync_ui(&shared_progress, &weak_progress);
-                        });
-                    let shared_h = shared_spawn.clone();
-                    let weak_h = weak_spawn.clone();
-                    let gate_h = gate_spawn.clone();
-                    let review_handler: crate::pipeline::ReviewHandler =
-                        Arc::new(move |candidates, hints| {
-                            let shared_c = shared_h.clone();
-                            let weak_c = weak_h.clone();
-                            let gate_c = gate_h.clone();
-                            Box::pin(async move {
-                                review_gate(shared_c, weak_c, gate_c, id, candidates, hints).await
-                            })
-                        });
-                    let options = crate::pipeline::ProcessOptions {
-                        output_dir: output_dir
-                            .clone()
-                            .unwrap_or_else(crate::pipeline::downloads_dir),
+                    process_single_item(
+                        shared_spawn.clone(),
+                        weak_spawn.clone(),
+                        gate_spawn.clone(),
+                        id,
+                        url,
                         format,
-                        id3_version: crate::model::Id3Version::V23,
-                        playlist_index: pl_index,
-                        playlist_total: pl_total,
-                        review: false,
-                        review_handler: Some(review_handler),
                         skip_existing,
-                        cancellation: Some(cancellation.clone()),
-                        progress: Some(progress),
-                        ..Default::default()
-                    };
-                    match crate::pipeline::process_single_video(&url, options).await {
-                        Ok(track) => {
-                            let artist = track.meta.artist.trim().to_string();
-                            let title = track.meta.title.trim().to_string();
-                            let display = if !artist.is_empty() && !title.is_empty() {
-                                format!("{artist} - {title}")
-                            } else if !title.is_empty() {
-                                title
-                            } else {
-                                guess_title(&url, ItemKind::Single)
-                            };
-                            let filename = track
-                                .output_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_else(|| display.clone());
-                            {
-                                let mut st = shared_spawn.lock().expect("queue lock");
-                                st.overall_status = format!("Saved: {filename}");
-                            }
-                            let output_path = track.output_path.clone();
-                            let _ = update_item(&shared_spawn, id, |item| {
-                                item.state = ItemState::Done;
-                                item.progress = 100;
-                                item.message = "Done".into();
-                                item.output_path = Some(output_path.clone());
-                                item.title = display.clone();
-                            });
-                        }
-                        Err(err) => {
-                            let msg = format!("{err:#}");
-                            if cancellation.load(Ordering::Relaxed)
-                                || msg.contains("skipped: review skipped")
-                            {
-                                let _ = update_item(&shared_spawn, id, |item| {
-                                    item.state = ItemState::Cancelled;
-                                    item.message = "Cancelled".into();
-                                });
-                            } else {
-                                fail_item(&shared_spawn, id, &msg);
-                            }
-                        }
-                    }
+                        cancellation.clone(),
+                        output_dir.clone(),
+                        pl_index,
+                        pl_total,
+                    )
+                    .await;
                 }
             }
             {
@@ -1001,6 +1168,7 @@ fn fail_item(shared: &SharedQueue, id: u64, error: &str) {
         item.message = error.to_string();
         item.review = None;
         item.playlist_req = None;
+        item.choice_req = None;
     }
 }
 
@@ -1494,6 +1662,23 @@ pub fn run() -> anyhow::Result<()> {
             }
             sync_ui(&shared, &weak);
         });
+    }
+
+    // --- Playlist choice pane -----------------------------------------------
+    {
+        let shared = shared.clone();
+        let weak = app.as_weak();
+        app.on_pl_choice_video(move || resolve_choice(&shared, &weak, PlaylistChoice::Video));
+    }
+    {
+        let shared = shared.clone();
+        let weak = app.as_weak();
+        app.on_pl_choice_playlist(move || resolve_choice(&shared, &weak, PlaylistChoice::Playlist));
+    }
+    {
+        let shared = shared.clone();
+        let weak = app.as_weak();
+        app.on_pl_choice_cancel(move || resolve_choice(&shared, &weak, PlaylistChoice::Cancel));
     }
 
     // --- Update banner ---------------------------------------------------------

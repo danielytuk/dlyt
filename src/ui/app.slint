@@ -181,7 +181,7 @@ component QueueRowCard inherits Rectangle {
                 width: 10px;
                 height: 10px;
                 border-radius: 5px;
-                background: root.qrow.state == 3 ? #2BD9A9 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 2 || root.qrow.state == 6 ? #D99A26 : root.qrow.state == 1 ? #4F7CFF : root.qrow.state == 5 ? #3A4358 : #5B6B82;
+                background: root.qrow.state == 3 ? #2BD9A9 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 2 || root.qrow.state == 6 || root.qrow.state == 7 ? #D99A26 : root.qrow.state == 1 ? #4F7CFF : root.qrow.state == 5 ? #3A4358 : #5B6B82;
                 animate background { duration: 200ms; }
             }
         }
@@ -197,7 +197,7 @@ component QueueRowCard inherits Rectangle {
             }
             Text {
                 text: root.qrow.subtitle;
-                color: root.qrow.state == 2 || root.qrow.state == 6 ? #D99A26 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 3 ? #2BD9A9 : #8F98AD;
+                color: root.qrow.state == 2 || root.qrow.state == 6 || root.qrow.state == 7 ? #D99A26 : root.qrow.state == 4 ? #E5534B : root.qrow.state == 3 ? #2BD9A9 : #8F98AD;
                 font-size: 11px;
             }
             if root.qrow.state == 1: Rectangle {
@@ -268,6 +268,7 @@ export component AppWindow inherits Window {
 
     in property <bool> has-review: false;
     in property <bool> has-playlist-pick: false;
+    in property <bool> has-playlist-choice: false;
     in-out property <int> review-item-id: -1;
     in-out property <bool> show-details: false;
 
@@ -332,6 +333,9 @@ export component AppWindow inherits Window {
     callback pl-select-none();
     callback pl-accept();
     callback pl-cancel();
+    callback pl-choice-video();
+    callback pl-choice-playlist();
+    callback pl-choice-cancel();
 
     Timer {
         interval: 460ms;
@@ -523,6 +527,21 @@ export component AppWindow inherits Window {
                 padding: 12px;
                 spacing: 8px;
 
+                if root.has-playlist-choice: VerticalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    Text { text: "Video or whole playlist?"; font-size: 18px; font-weight: 700; color: #E7EAF0; }
+                    Rectangle { width: 120px; height: 3px; border-radius: 2px; background: @linear-gradient(90deg, #7C5CFF 0%, #00C2FF 100%); }
+                    Text { text: "This link points to a video inside a playlist. Download just this video, or choose tracks from the whole playlist?"; color: #C8CEDC; wrap: word-wrap; font-size: 13px; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+                        Button { text: "Download this video"; primary: true; clicked => { root.pl-choice-video(); } }
+                        Button { text: "Whole playlist"; clicked => { root.pl-choice-playlist(); } }
+                        Button { text: "Cancel"; clicked => { root.pl-choice-cancel(); } }
+                    }
+                }
+
                 if root.has-playlist-pick: VerticalLayout {
                     alignment: start;
                     spacing: 8px;
@@ -673,7 +692,7 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                if !root.has-review && !root.has-playlist-pick: VerticalLayout {
+                if !root.has-review && !root.has-playlist-pick && !root.has-playlist-choice: VerticalLayout {
                     alignment: start;
                     spacing: 8px;
                     if root.selected-row-id < 0: VerticalLayout {
